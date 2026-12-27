@@ -58,10 +58,7 @@ type ResultPublisher interface {
 
 type contextKey string
 
-const (
-	userContextKey  contextKey = "upzo_user"
-	probeContextKey contextKey = "upzo_probe"
-)
+const userContextKey contextKey = "upzo_user"
 
 // Options configures the HTTP API server dependencies.
 type Options struct {
@@ -297,6 +294,7 @@ func (l *ipLimiter) allow(r *http.Request) bool {
 var (
 	authLimiter      = newIPLimiter(20, time.Minute)
 	subscribeLimiter = newIPLimiter(10, time.Minute)
+	unlockLimiter    = newIPLimiter(10, time.Minute)
 )
 
 func (s *Server) requestLogger(next http.Handler) http.Handler {
@@ -1298,6 +1296,10 @@ func (s *Server) handleUnsubscribeSubscriber(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handlePublicUnlock(w http.ResponseWriter, r *http.Request) {
+	if !unlockLimiter.allow(r) {
+		writeError(w, http.StatusTooManyRequests, "too many unlock attempts, please wait")
+		return
+	}
 	slug := chi.URLParam(r, "slug")
 	isPublic, hash, err := s.store.GetPublicStatusAccess(r.Context(), slug)
 	if err != nil || !isPublic {
