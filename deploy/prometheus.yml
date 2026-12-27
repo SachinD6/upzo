@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  - job_name: upzo-single
+    static_configs:
+      - targets: ["upzo:8080"]
+    metrics_path: /metrics
+
+  - job_name: upzo-scale
+    static_configs:
+      - targets:
+          - "api:8080"
+          - "scheduler-1:8080"
+          - "scheduler-2:8080"
+          - "probe-us-east:8080"
+          - "probe-eu-central:8080"
+          - "probe-ap-south:8080"
+          - "writer:8080"
+          - "alerter:8080"
+    metrics_path: /metrics

@@ -1,0 +1,284 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  /* Surfaces */
+  --canvas: #fafafa;
+  --surface: #ffffff;
+  --subtle: #f4f4f2;
+  --elevated: #ffffff;
+  --border: #e7e7e4;
+  --border-strong: #d4d4cf;
+
+  /* Typography */
+  --ink: #111110;
+  --secondary: #575752;
+  --muted: #85857e;
+
+  /* Semantic Status (colorblind-friendly, restrained) */
+  --status-up: #0d9488;
+  --status-up-soft: #f0fdfa;
+  --status-up-border: #99f6e4;
+
+  --status-degraded: #d97706;
+  --status-degraded-soft: #fffbeb;
+  --status-degraded-border: #fde68a;
+
+  --status-down: #dc2626;
+  --status-down-soft: #fef2f2;
+  --status-down-border: #fecaca;
+
+  --status-maintenance: #2563eb;
+  --status-maintenance-soft: #eff6ff;
+  --status-maintenance-border: #bfdbfe;
+
+  --status-paused: #78716c;
+  --status-paused-soft: #f5f5f4;
+  --status-paused-border: #e7e5e4;
+
+  /* Chart Waterfall Segments */
+  --wf-dns: #64748b;
+  --wf-tcp: #0284c7;
+  --wf-tls: #0d9488;
+  --wf-ttfb: #d97706;
+  --wf-transfer: #78716c;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px 0 rgb(17 17 16 / 0.04);
+  --shadow-sm: 0 1px 3px 0 rgb(17 17 16 / 0.06), 0 1px 2px -1px rgb(17 17 16 / 0.04);
+  --shadow-md: 0 8px 24px -6px rgb(17 17 16 / 0.1), 0 2px 6px -2px rgb(17 17 16 / 0.05);
+  --shadow-lg: 0 20px 48px -12px rgb(17 17 16 / 0.16);
+
+  /* Accent */
+  --accent: #111110;
+  --accent-fg: #ffffff;
+  --ring: rgb(17 17 16 / 0.16);
+}
+
+.dark {
+  /* Surfaces */
+  --canvas: #0b0b0a;
+  --surface: #131312;
+  --subtle: #1b1b19;
+  --elevated: #171715;
+  --border: #262623;
+  --border-strong: #353530;
+
+  /* Typography */
+  --ink: #f5f5f2;
+  --secondary: #a3a39b;
+  --muted: #6e6e67;
+
+  /* Semantic Status */
+  --status-up: #14b8a6;
+  --status-up-soft: rgb(20 184 166 / 0.12);
+  --status-up-border: rgb(20 184 166 / 0.28);
+
+  --status-degraded: #f59e0b;
+  --status-degraded-soft: rgb(245 158 11 / 0.12);
+  --status-degraded-border: rgb(245 158 11 / 0.28);
+
+  --status-down: #ef4444;
+  --status-down-soft: rgb(239 68 68 / 0.13);
+  --status-down-border: rgb(239 68 68 / 0.3);
+
+  --status-maintenance: #3b82f6;
+  --status-maintenance-soft: rgb(59 130 246 / 0.12);
+  --status-maintenance-border: rgb(59 130 246 / 0.3);
+
+  --status-paused: #78716c;
+  --status-paused-soft: rgb(120 113 108 / 0.14);
+  --status-paused-border: rgb(120 113 108 / 0.28);
+
+  /* Chart Waterfall Segments */
+  --wf-dns: #94a3b8;
+  --wf-tcp: #38bdf8;
+  --wf-tls: #2dd4bf;
+  --wf-ttfb: #fbbf24;
+  --wf-transfer: #a8a29e;
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.28);
+  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.36);
+  --shadow-md: 0 10px 28px -6px rgb(0 0 0 / 0.55);
+  --shadow-lg: 0 24px 56px -12px rgb(0 0 0 / 0.72);
+
+  /* Accent */
+  --accent: #f5f5f2;
+  --accent-fg: #0b0b0a;
+  --ring: rgb(245 245 242 / 0.2);
+}
+
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-subtle: var(--subtle);
+  --color-elevated: var(--elevated);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+
+  --color-ink: var(--ink);
+  --color-secondary: var(--secondary);
+  --color-muted: var(--muted);
+
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+
+  --color-status-up: var(--status-up);
+  --color-status-degraded: var(--status-degraded);
+  --color-status-down: var(--status-down);
+  --color-status-maintenance: var(--status-maintenance);
+  --color-status-paused: var(--status-paused);
+}
+
+@layer base {
+  html {
+    background-color: var(--canvas);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    background-color: var(--canvas);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    min-height: 100dvh;
+  }
+
+  * {
+    border-color: var(--border);
+  }
+
+  ::selection {
+    background-color: var(--status-up-soft);
+    color: var(--ink);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle live pulse ring that respects reduced motion */
+@keyframes upzo-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+  75%,
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+.animate-upzo-ping {
+  animation: upzo-ping 2.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes upzo-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.upzo-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--subtle) 0%,
+    var(--border) 50%,
+    var(--subtle) 100%
+  );
+  background-size: 200% 100%;
+  animation: upzo-shimmer 1.6s ease-in-out infinite;
+}
+
+@keyframes upzo-drawer-in {
+  from {
+    transform: translateX(100%);
+    opacity: 0.85;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.animate-drawer-in {
+  animation: upzo-drawer-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes upzo-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: upzo-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes upzo-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-overlay-in {
+  animation: upzo-overlay-in 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-upzo-ping,
+  .upzo-skeleton,
+  .animate-drawer-in,
+  .animate-fade-in,
+  .animate-overlay-in {
+    animation: none !important;
+  }
+}
+
+/* Crisp custom scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: var(--border-strong);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--muted);
+}
+
+/* Recharts minimal overrides */
+.recharts-cartesian-axis-tick-value {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  fill: var(--muted);
+}
+.recharts-cartesian-grid line {
+  stroke: var(--border);
+}

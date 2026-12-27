@@ -1,0 +1,82 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Checks / sec",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (region, ok) (rate(upzo_checks_total[1m]))",
+          "legendFormat": "{{region}} (ok={{ok}})"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 2,
+      "title": "Check Duration p95 (s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, region) (rate(upzo_check_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{region}} p95"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 3,
+      "title": "Scheduler Dispatch Jitter p95 (s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(upzo_scheduler_jitter_seconds_bucket[5m])))",
+          "legendFormat": "p95 jitter"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 4,
+      "title": "Writer Batch Size (avg)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
+      "targets": [
+        {
+          "expr": "rate(upzo_writer_batch_size_sum[5m]) / clamp_min(rate(upzo_writer_batch_size_count[5m]), 1)",
+          "legendFormat": "rows/batch"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Alerts Delivered / min",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
+      "targets": [
+        {
+          "expr": "sum by (channel_type, status) (rate(upzo_alerts_total[5m]) * 60)",
+          "legendFormat": "{{channel_type}} ({{status}})"
+        }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["upzo", "monitoring"],
+  "time": { "from": "now-1h", "to": "now" },
+  "timezone": "browser",
+  "title": "Upzo Distributed Fleet Overview",
+  "uid": "upzo-overview",
+  "version": 1
+}

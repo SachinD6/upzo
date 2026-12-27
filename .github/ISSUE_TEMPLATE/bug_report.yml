@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a reproducible bug in Upzo
+title: "bug: "
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run docker compose up --build -d
+        2. Open http://localhost:3000
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: v0.1.0 or commit SHA
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment
+      options:
+        - Easy mode (docker-compose.yml)
+        - Scale mode (docker-compose.scale.yml)
+        - Local development
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste relevant logs from `docker compose logs` and remove secrets first.
+      render: shell

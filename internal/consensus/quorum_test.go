@@ -1,0 +1,261 @@
+package consensus
+
+import (
+	"testing"
+	"time"
+
+	"github.com/SachinD6/upzo/internal/model"
+)
+
+func state(region string, ok bool, latencyMs int, age time.Duration, now time.Time) model.RegionState {
+	return model.RegionState{
+		Region:    region,
+		Ok:        ok,
+		LatencyMs: latencyMs,
+		CheckedAt: now.Add(-age),
+	}
+}
+
+func TestEvaluateQuorumSingleRegionHealthyAndDown(t *testing.T) {
+	now := time.Now().UTC()
+	healthy := []model.RegionState{state("default", true, 30, time.Second, now)}
+
+	res := EvaluateQuorum(QuorumInput{
+		CurrentStatus:        model.StatusUp,
+		RegionStates:         healthy,
+		QuorumThreshold:      1,
+		FailureThreshold:     2,
+		RecoveryThreshold:    2,
+		IntervalSeconds:      60,
+		ConsecutiveFailures:  3,
+		ConsecutiveSuccesses: 3,
+		Now:                  now,
+	})
+	if res.NextStatus != model.StatusUp {
+		t.Fatalf("expected up, got %s", res.NextStatus)
+	}
+	if res.FailingRegions != 0 || res.PassingRegions != 1 {
+		t.Fatalf("unexpected counts: %+v", res)
+	}
+	if res.ConsecutiveFailures != 0 || res.ConsecutiveSuccesses != 4 {
+		t.Fatalf("unexpected counters: %+v", res)
+	}
+
+	failing := []model.RegionState{state("default", false, 0, time.Second, now)}
+	// First failure below failure_threshold=2 holds up status.
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:     model.StatusUp,
+		RegionStates:      failing,
+		QuorumThreshold:   1,
+		FailureThreshold:  2,
+		RecoveryThreshold: 2,
+		IntervalSeconds:   60,
+		Now:               now,
+	})
+	if res.NextStatus != model.StatusUp || !res.QuorumFailed || res.ConsecutiveFailures != 1 {
+		t.Fatalf("first failure should hold up and count 1: %+v", res)
+	}
+	// Second consecutive failure trips down.
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:       model.StatusUp,
+		RegionStates:        failing,
+		QuorumThreshold:     1,
+		FailureThreshold:    2,
+		RecoveryThreshold:   2,
+		IntervalSeconds:     60,
+		ConsecutiveFailures: 1,
+		Now:                 now,
+	})
+	if res.NextStatus != model.StatusDown || res.ConsecutiveFailures != 2 {
+		t.Fatalf("second failure should be down: %+v", res)
+	}
+}
+
+func TestEvaluateQuorumTwoOfThree(t *testing.T) {
+	now := time.Now().UTC()
+
+	twoFailing := []model.RegionState{
+		state("us-east", false, 0, time.Second, now),
+		state("eu-west", false, 0, 2*time.Second, now),
+		state("ap-south", true, 50, time.Second, now),
+	}
+	res := EvaluateQuorum(QuorumInput{
+		CurrentStatus:     model.StatusUp,
+		RegionStates:      twoFailing,
+		QuorumThreshold:   2,
+		FailureThreshold:  1,
+		RecoveryThreshold: 2,
+		IntervalSeconds:   60,
+		Now:               now,
+	})
+	if res.NextStatus != model.StatusDown {
+		t.Fatalf("2/3 failing with quorum 2 should be down: %+v", res)
+	}
+	if !res.QuorumFailed || res.FailingRegions != 2 || res.PassingRegions != 1 {
+		t.Fatalf("unexpected quorum result: %+v", res)
+	}
+
+	oneFailing := []model.RegionState{
+		state("us-east", true, 50, time.Second, now),
+		state("eu-west", false, 0, time.Second, now),
+		state("ap-south", true, 60, time.Second, now),
+	}
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:     model.StatusUp,
+		RegionStates:      oneFailing,
+		QuorumThreshold:   2,
+		FailureThreshold:  1,
+		RecoveryThreshold: 2,
+		IntervalSeconds:   60,
+		Now:               now,
+	})
+	if res.NextStatus != model.StatusDegraded {
+		t.Fatalf("1/3 failing with quorum 2 should be degraded: %+v", res)
+	}
+	if res.QuorumFailed || !res.Degraded || res.FailingRegions != 1 {
+		t.Fatalf("unexpected degraded result: %+v", res)
+	}
+}
+
+func TestEvaluateQuorumIgnoresStaleRegionStates(t *testing.T) {
+	now := time.Now().UTC()
+	// Two stale failures must be ignored; only the fresh healthy region counts.
+	states := []model.RegionState{
+		state("us-east", false, 0, 10*time.Minute, now),
+		state("eu-west", false, 0, 6*time.Minute, now),
+		state("ap-south", true, 40, time.Second, now),
+	}
+	res := EvaluateQuorum(QuorumInput{
+		CurrentStatus:        model.StatusDown,
+		RegionStates:         states,
+		QuorumThreshold:      2,
+		FailureThreshold:     1,
+		RecoveryThreshold:    2,
+		IntervalSeconds:      60,
+		ConsecutiveSuccesses: 1,
+		Now:                  now,
+	})
+	if res.StaleIgnored != 2 {
+		t.Fatalf("expected 2 stale ignored, got %d", res.StaleIgnored)
+	}
+	if res.FailingRegions != 0 || res.QuorumFailed {
+		t.Fatalf("stale failures should not count: %+v", res)
+	}
+	// Recovery threshold 2 with 1 prior success => now recovers.
+	if res.NextStatus != model.StatusUp || res.ConsecutiveSuccesses != 2 {
+		t.Fatalf("expected recovery to up: %+v", res)
+	}
+}
+
+func TestEvaluateQuorumMaintenanceAndPausedOverride(t *testing.T) {
+	now := time.Now().UTC()
+	states := []model.RegionState{state("default", false, 0, time.Second, now)}
+
+	res := EvaluateQuorum(QuorumInput{
+		CurrentStatus:   model.StatusDown,
+		Maintenance:     true,
+		RegionStates:    states,
+		QuorumThreshold: 1,
+		Now:             now,
+	})
+	if res.NextStatus != model.StatusMaintenance {
+		t.Fatalf("maintenance should override to maintenance, got %s", res.NextStatus)
+	}
+	if res.ConsecutiveFailures != 0 || res.ConsecutiveSuccesses != 0 {
+		t.Fatalf("maintenance should reset counters: %+v", res)
+	}
+
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:   model.StatusDown,
+		Paused:          true,
+		RegionStates:    states,
+		QuorumThreshold: 1,
+		Now:             now,
+	})
+	if res.NextStatus != model.StatusPaused {
+		t.Fatalf("paused should override to paused, got %s", res.NextStatus)
+	}
+}
+
+func TestEvaluateQuorumLatencyDegraded(t *testing.T) {
+	now := time.Now().UTC()
+	res := EvaluateQuorum(QuorumInput{
+		CurrentStatus:   model.StatusUp,
+		RegionStates:    []model.RegionState{state("default", true, 450, time.Second, now)},
+		QuorumThreshold: 1,
+		MaxLatencyMs:    200,
+		Now:             now,
+	})
+	if res.NextStatus != model.StatusDegraded || !res.Degraded || !res.LatencyDegraded {
+		t.Fatalf("high latency should be degraded: %+v", res)
+	}
+	// From degraded, a healthy fast result returns to up immediately.
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:   model.StatusDegraded,
+		RegionStates:    []model.RegionState{state("default", true, 50, time.Second, now)},
+		QuorumThreshold: 1,
+		MaxLatencyMs:    200,
+		Now:             now,
+	})
+	if res.NextStatus != model.StatusUp {
+		t.Fatalf("degraded should recover to up: %+v", res)
+	}
+}
+
+func TestEvaluateQuorumHysteresisThresholds(t *testing.T) {
+	now := time.Now().UTC()
+	failing := []model.RegionState{state("default", false, 0, time.Second, now)}
+	healthy := []model.RegionState{state("default", true, 20, time.Second, now)}
+
+	// Degraded -> down needs FailureThreshold consecutive quorum failures.
+	res := EvaluateQuorum(QuorumInput{
+		CurrentStatus:       model.StatusDegraded,
+		RegionStates:        failing,
+		QuorumThreshold:     1,
+		FailureThreshold:    3,
+		RecoveryThreshold:   2,
+		Now:                 now,
+		ConsecutiveFailures: 1,
+	})
+	if res.NextStatus != model.StatusDegraded || res.ConsecutiveFailures != 2 {
+		t.Fatalf("failure 2/3 should stay degraded: %+v", res)
+	}
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:       model.StatusDegraded,
+		RegionStates:        failing,
+		QuorumThreshold:     1,
+		FailureThreshold:    3,
+		RecoveryThreshold:   2,
+		Now:                 now,
+		ConsecutiveFailures: 2,
+	})
+	if res.NextStatus != model.StatusDown || res.ConsecutiveFailures != 3 {
+		t.Fatalf("failure 3/3 should go down: %+v", res)
+	}
+
+	// Down -> up needs RecoveryThreshold consecutive successes.
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:        model.StatusDown,
+		RegionStates:         healthy,
+		QuorumThreshold:      1,
+		FailureThreshold:     3,
+		RecoveryThreshold:    2,
+		ConsecutiveSuccesses: 0,
+		Now:                  now,
+	})
+	if res.NextStatus != model.StatusDown || res.ConsecutiveSuccesses != 1 {
+		t.Fatalf("first success should stay down: %+v", res)
+	}
+	res = EvaluateQuorum(QuorumInput{
+		CurrentStatus:        model.StatusDown,
+		RegionStates:         healthy,
+		QuorumThreshold:      1,
+		FailureThreshold:     3,
+		RecoveryThreshold:    2,
+		ConsecutiveSuccesses: 1,
+		Now:                  now,
+	})
+	if res.NextStatus != model.StatusUp || res.ConsecutiveSuccesses != 2 {
+		t.Fatalf("second success should recover: %+v", res)
+	}
+}

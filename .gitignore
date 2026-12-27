@@ -1,0 +1,27 @@
+# Binaries
+/bin/
+/upzo
+/bench
+/mocktarget
+
+# Node / Next.js
+node_modules/
+apps/web/.next/
+apps/web/out/
+apps/web/.turbo/
+*.tsbuildinfo
+next-env.d.ts
+
+# Env & local state
+.env
+.env.local
+.env.*.local
+*.log
+*.sqlite
+*.db
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+coverage.out

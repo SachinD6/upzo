@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+
+RUN apk add --no-cache ca-certificates tzdata
+
+COPY go.mod go.sum* ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/upzo ./cmd/upzo && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/bench ./cmd/bench
+
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates tzdata && \
+    adduser -D -u 10001 upzo
+
+USER upzo
+WORKDIR /app
+
+COPY --from=builder /out/upzo /usr/local/bin/upzo
+COPY --from=builder /out/bench /usr/local/bin/bench
+
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["/usr/local/bin/upzo", "--check-health"]
+
+ENTRYPOINT ["/usr/local/bin/upzo"]

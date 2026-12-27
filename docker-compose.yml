@@ -1,0 +1,144 @@
+# Upzo — Open-source Distributed Uptime Monitoring & Public Status Pages
+#
+# Easy mode (single-node, zero ops):
+#   docker compose up -d
+#
+# Scale mode (NATS JetStream + replicated schedulers + 3 region probes + Prometheus/Grafana):
+#   docker compose --profile scale up -d
+
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-upzo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-upzo}
+      POSTGRES_DB: ${POSTGRES_DB:-upzo}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-upzo} -d ${POSTGRES_DB:-upzo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # Easy Mode (default): single Go binary running all roles + Postgres queue
+  # ---------------------------------------------------------------------------
+  upzo:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ROLE: all
+      REGION: ${REGION:-default}
+      DATABASE_URL: postgres://${POSTGRES_USER:-upzo}:${POSTGRES_PASSWORD:-upzo}@postgres:5432/${POSTGRES_DB:-upzo}?sslmode=disable
+      QUEUE_DRIVER: ${QUEUE_DRIVER:-postgres}
+      HTTP_ADDR: ":8080"
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      APP_BASE_URL: ${APP_BASE_URL:-${UPZO_DOMAIN:+https://${UPZO_DOMAIN}}}
+      SEED_DEMO: ${SEED_DEMO:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-${UPZO_DOMAIN:+true}}
+      PROBE_CONCURRENCY: ${PROBE_CONCURRENCY:-64}
+      TELEGRAM_POLL_ENABLED: ${TELEGRAM_POLL_ENABLED:-true}
+      UPZO_ALLOW_PRIVATE_SUBSCRIBERS: ${UPZO_ALLOW_PRIVATE_SUBSCRIBERS:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+      args:
+        UPZO_API_URL: http://upzo:8080
+    restart: unless-stopped
+    depends_on:
+      upzo:
+        condition: service_healthy
+    environment:
+      UPZO_API_URL: http://upzo:8080
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # Scale Mode (--profile scale): decoupled NATS JetStream + multi-region fleet
+  # Run with: docker compose -f docker-compose.scale.yml up -d
+  # ---------------------------------------------------------------------------
+  nats:
+    profiles: ["scale"]
+    image: nats:2.11-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - natsdata:/data
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+
+  prometheus:
+    profiles: ["scale"]
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    profiles: ["scale"]
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "3001:3000"
+
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      upzo:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    environment:
+      UPZO_DOMAIN: ${UPZO_DOMAIN:-upzo.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+
+volumes:
+  pgdata:
+  natsdata:
+  promdata:
+  grafanadata:
+  caddydata:
+  caddyconfig:

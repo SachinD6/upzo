@@ -1,0 +1,262 @@
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/SachinD6/upzo/internal/model"
+)
+
+const (
+	pgMaxAttempts     = 5
+	pgStaleLockAfter  = 2 * time.Minute
+	pgDefaultBatch    = 32
+	pgResultBatch     = 1000
+	pgDefaultPoll     = 500 * time.Millisecond
+	pgReclaimInterval = 15 * time.Second
+)
+
+// PostgresQueue implements Queue on top of the task_queue table. It is the
+// zero-dependency "lite" transport using FOR UPDATE SKIP LOCKED for work
+// claiming, exponential retry backoff and stale lock reclamation.
+type PostgresQueue struct {
+	pool         *pgxpool.Pool
+	workerID     string
+	pollInterval time.Duration
+	batchSize    int
+
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+// NewPostgresQueue creates a Postgres-backed queue. pollInterval defaults to
+// 500ms when non-positive.
+func NewPostgresQueue(pool *pgxpool.Pool, workerID string, pollInterval time.Duration) *PostgresQueue {
+	if pollInterval <= 0 {
+		pollInterval = pgDefaultPoll
+	}
+	if workerID == "" {
+		workerID = "upzo-worker"
+	}
+	return &PostgresQueue{
+		pool:         pool,
+		workerID:     workerID,
+		pollInterval: pollInterval,
+		batchSize:    pgDefaultBatch,
+		closed:       make(chan struct{}),
+	}
+}
+
+func (q *PostgresQueue) Name() string { return "postgres" }
+
+func (q *PostgresQueue) Close() error {
+	q.closeOnce.Do(func() { close(q.closed) })
+	return nil
+}
+
+func (q *PostgresQueue) enqueue(ctx context.Context, topic string, payload any) error {
+	if q.pool == nil {
+		return fmt.Errorf("postgres queue: nil pool")
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal %s payload: %w", topic, err)
+	}
+	_, err = q.pool.Exec(ctx, `INSERT INTO task_queue (topic, payload) VALUES ($1, $2)`, topic, raw)
+	if err != nil {
+		return fmt.Errorf("enqueue %s: %w", topic, err)
+	}
+	return nil
+}
+
+func (q *PostgresQueue) PublishTask(ctx context.Context, task model.CheckTask) error {
+	return q.enqueue(ctx, TaskTopic(task.Region), task)
+}
+
+func (q *PostgresQueue) PublishResult(ctx context.Context, result model.CheckResult) error {
+	return q.enqueue(ctx, TopicCheckResults, result)
+}
+
+func (q *PostgresQueue) PublishAlert(ctx context.Context, alert model.AlertEvent) error {
+	return q.enqueue(ctx, TopicAlertEvents, alert)
+}
+
+func (q *PostgresQueue) SubscribeTasks(ctx context.Context, region string, handler func(context.Context, model.CheckTask) error) error {
+	return q.subscribeTask(ctx, TaskTopic(region), handler)
+}
+
+func (q *PostgresQueue) SubscribeResults(ctx context.Context, handler func(context.Context, model.CheckResult) error) error {
+	return q.subscribeRaw(ctx, TopicCheckResults, func(c context.Context, raw []byte) error {
+		var r model.CheckResult
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return fmt.Errorf("decode check result: %w", err)
+		}
+		return handler(c, r)
+	})
+}
+
+func (q *PostgresQueue) SubscribeAlerts(ctx context.Context, handler func(context.Context, model.AlertEvent) error) error {
+	return q.subscribeRaw(ctx, TopicAlertEvents, func(c context.Context, raw []byte) error {
+		var ev model.AlertEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return fmt.Errorf("decode alert event: %w", err)
+		}
+		return handler(c, ev)
+	})
+}
+
+func (q *PostgresQueue) subscribeTask(ctx context.Context, topic string, handler func(context.Context, model.CheckTask) error) error {
+	return q.subscribeRaw(ctx, topic, func(c context.Context, raw []byte) error {
+		var task model.CheckTask
+		if err := json.Unmarshal(raw, &task); err != nil {
+			return fmt.Errorf("decode check task: %w", err)
+		}
+		return handler(c, task)
+	})
+}
+
+type pgRow struct {
+	id       int64
+	payload  []byte
+	attempts int
+}
+
+func (q *PostgresQueue) subscribeRaw(ctx context.Context, topic string, handler func(context.Context, []byte) error) error {
+	if q.pool == nil {
+		return fmt.Errorf("postgres queue: nil pool")
+	}
+	if handler == nil {
+		return fmt.Errorf("postgres queue: nil handler")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ticker := time.NewTicker(q.pollInterval)
+	defer ticker.Stop()
+
+	var lastReclaim time.Time
+	for {
+		if q.isClosed() {
+			return nil
+		}
+		if time.Since(lastReclaim) >= pgReclaimInterval {
+			q.reclaimStale(ctx)
+			lastReclaim = time.Now()
+		}
+		limit := q.batchSize
+		if topic == TopicCheckResults && limit < pgResultBatch {
+			limit = pgResultBatch
+		}
+		if err := q.pollOnce(ctx, topic, limit, handler); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			slog.Warn("postgres queue poll failed", "topic", topic, "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-q.closed:
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func (q *PostgresQueue) isClosed() bool {
+	select {
+	case <-q.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (q *PostgresQueue) reclaimStale(ctx context.Context) {
+	_, err := q.pool.Exec(ctx, `
+		UPDATE task_queue
+		SET locked_by = NULL, locked_at = NULL
+		WHERE locked_by IS NOT NULL AND locked_at < now() - interval '2 minutes'`)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("postgres queue stale lock reclaim failed", "err", err)
+	}
+}
+
+func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, handler func(context.Context, []byte) error) error {
+	rows, err := q.pool.Query(ctx, `
+		WITH claimed AS (
+			SELECT id
+			FROM task_queue
+			WHERE topic = $1 AND locked_by IS NULL AND available_at <= now()
+			ORDER BY available_at ASC, id ASC
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE task_queue q
+		SET locked_by = $3, locked_at = now(), attempts = q.attempts + 1
+		FROM claimed
+		WHERE q.id = claimed.id
+		RETURNING q.id, q.payload, q.attempts`, topic, limit, q.workerID)
+	if err != nil {
+		return err
+	}
+	batch, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pgRow, error) {
+		var r pgRow
+		err := row.Scan(&r.id, &r.payload, &r.attempts)
+		return r, err
+	})
+	if err != nil {
+		return err
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	for _, row := range batch {
+		wg.Add(1)
+		go func(r pgRow) {
+			defer wg.Done()
+			q.handleRow(ctx, topic, r, handler)
+		}(row)
+	}
+	wg.Wait()
+	return nil
+}
+
+func (q *PostgresQueue) handleRow(ctx context.Context, topic string, row pgRow, handler func(context.Context, []byte) error) {
+	hctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	herr := handler(hctx, row.payload)
+	if herr == nil {
+		if _, err := q.pool.Exec(ctx, `DELETE FROM task_queue WHERE id = $1 AND locked_by = $2`, row.id, q.workerID); err != nil && ctx.Err() == nil {
+			slog.Warn("postgres queue delete failed", "topic", topic, "id", row.id, "err", err)
+		}
+		return
+	}
+	if row.attempts >= pgMaxAttempts {
+		slog.Error("postgres queue dropping message after max attempts", "topic", topic, "id", row.id, "attempts", row.attempts, "err", herr)
+		if _, err := q.pool.Exec(ctx, `DELETE FROM task_queue WHERE id = $1 AND locked_by = $2`, row.id, q.workerID); err != nil && ctx.Err() == nil {
+			slog.Warn("postgres queue delete failed", "id", row.id, "err", err)
+		}
+		return
+	}
+	backoff := time.Second << min(row.attempts, 8)
+	if backoff > 5*time.Minute {
+		backoff = 5 * time.Minute
+	}
+	_, err := q.pool.Exec(ctx, `
+		UPDATE task_queue
+		SET locked_by = NULL, locked_at = NULL, available_at = now() + make_interval(secs => $3)
+		WHERE id = $1 AND locked_by = $2`, row.id, q.workerID, backoff.Seconds())
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("postgres queue retry requeue failed", "id", row.id, "err", err)
+	}
+}

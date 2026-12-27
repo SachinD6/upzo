@@ -1,0 +1,62 @@
+# Example Upzo declarative configuration (two-way synced with the UI)
+# Sync via: curl -X POST -H "Authorization: Bearer $UPZO_API_KEY" --data-binary @upzo.yaml http://localhost:8080/api/v1/config/yaml
+# Or set CONFIG_FILE=/app/upzo.yaml to apply automatically on startup.
+
+version: 1
+
+monitors:
+  - slug: core-api
+    name: Core API
+    type: http
+    target: https://api.example.com/health
+    method: GET
+    interval_seconds: 30
+    timeout_ms: 5000
+    regions: [us-east-1, eu-central-1, ap-south-1]
+    quorum_threshold: 2
+    failure_threshold: 2
+    recovery_threshold: 2
+    assertions:
+      status_codes: [200]
+      max_latency_ms: 800
+      json_path: status
+      json_equals: ok
+    tags: [production, api]
+
+  - slug: auth-tls
+    name: Auth TLS Certificate
+    type: tls
+    target: auth.example.com:443
+    interval_seconds: 3600
+    tls_warn_days: 14
+    regions: [us-east-1]
+    tags: [security]
+
+  - slug: primary-dns
+    name: Primary DNS
+    type: dns
+    target: example.com
+    dns_record_type: A
+    interval_seconds: 300
+    regions: [us-east-1, eu-central-1]
+    tags: [infra]
+
+status_pages:
+  - slug: default
+    title: Example Cloud Status
+    description: Live availability and incident history for all public services.
+    accent_color: "#0D9488"
+    theme: system
+    is_public: true
+    show_latency: true
+    groups:
+      - name: Core Platform
+        items:
+          - monitor_slug: core-api
+            display_name: Core API
+      - name: Security & DNS
+        items:
+          - monitor_slug: auth-tls
+            display_name: Auth TLS Certificate
+          - monitor_slug: primary-dns
+            display_name: Primary DNS

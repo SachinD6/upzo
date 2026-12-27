@@ -1,0 +1,225 @@
+# Full distributed deployment demonstrating horizontal scaling with zero code changes.
+# Usage: docker compose -f docker-compose.scale.yml up --build -d
+
+x-common-env: &common_env
+  DATABASE_URL: postgres://${POSTGRES_USER:-upzo}:${POSTGRES_PASSWORD:-upzo}@postgres:5432/${POSTGRES_DB:-upzo}?sslmode=disable
+  QUEUE_DRIVER: nats
+  NATS_URL: nats://nats:4222
+  HTTP_ADDR: ":8080"
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+  APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  UPZO_ALLOW_PRIVATE_SUBSCRIBERS: ${UPZO_ALLOW_PRIVATE_SUBSCRIBERS:-false}
+  SEED_DEMO: "false"
+
+services:
+  postgres:
+    image: timescale/timescaledb:latest-pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-upzo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-upzo}
+      POSTGRES_DB: ${POSTGRES_DB:-upzo}
+    volumes:
+      - pgdata_scale:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-upzo} -d ${POSTGRES_DB:-upzo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: nats:2.11-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - natsdata_scale:/data
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+
+  api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    environment:
+      <<: *common_env
+      ROLE: api
+      SEED_DEMO: ${SEED_DEMO:-false}
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+
+  scheduler-1:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    environment:
+      <<: *common_env
+      ROLE: scheduler
+      NODE_ID: scheduler-1
+      SCHEDULER_BATCH_SIZE: "500"
+      SCHEDULER_INTERVAL: "500ms"
+
+  scheduler-2:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    environment:
+      <<: *common_env
+      ROLE: scheduler
+      NODE_ID: scheduler-2
+      SCHEDULER_BATCH_SIZE: "500"
+      SCHEDULER_INTERVAL: "500ms"
+
+  probe-us-east:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *common_env
+      ROLE: probe
+      REGION: us-east-1
+      NODE_ID: probe-us-east-1
+      PROBE_CONCURRENCY: "128"
+
+  probe-eu-central:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *common_env
+      ROLE: probe
+      REGION: eu-central-1
+      NODE_ID: probe-eu-central-1
+      PROBE_CONCURRENCY: "128"
+
+  probe-ap-south:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *common_env
+      ROLE: probe
+      REGION: ap-south-1
+      NODE_ID: probe-ap-south-1
+      PROBE_CONCURRENCY: "128"
+
+  writer:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    environment:
+      <<: *common_env
+      ROLE: writer
+      NODE_ID: writer-1
+      WRITER_BATCH_SIZE: "1000"
+      WRITER_FLUSH_INTERVAL: "500ms"
+
+  alerter:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    environment:
+      <<: *common_env
+      ROLE: alerter
+      NODE_ID: alerter-1
+      TELEGRAM_POLL_ENABLED: ${TELEGRAM_POLL_ENABLED:-true}
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+      args:
+        UPZO_API_URL: http://api:8080
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      UPZO_API_URL: http://api:8080
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata_scale:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata_scale:/var/lib/grafana
+    ports:
+      - "3001:3000"
+
+volumes:
+  pgdata_scale:
+  natsdata_scale:
+  promdata_scale:
+  grafanadata_scale:

@@ -1,0 +1,15 @@
+.git
+node_modules
+apps/web/node_modules
+apps/web/.next
+apps/web/out
+apps/web/.turbo
+/bin
+/upzo
+/bench
+/mocktarget
+*.tsbuildinfo
+*.log
+.env
+.env.*
+coverage.out

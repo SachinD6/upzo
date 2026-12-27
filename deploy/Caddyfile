@@ -1,0 +1,39 @@
+# Caddy reverse proxy with automatic HTTPS for the dashboard and custom status domains.
+# Set UPZO_DOMAIN (e.g. status.example.com) in .env or the shell before running
+# `docker compose --profile tls up -d`.
+
+{
+	# On-demand TLS is only issued for domains configured on a public status page:
+	on_demand_tls {
+		ask http://upzo:8080/api/v1/public/custom-domain
+	}
+}
+
+http://localhost, https://{$UPZO_DOMAIN:upzo.example.com} {
+	encode gzip zstd
+
+	handle /api/* {
+		reverse_proxy upzo:8080
+	}
+
+	handle /healthz {
+		reverse_proxy upzo:8080
+	}
+
+	handle /metrics {
+		respond "Forbidden" 403
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}
+
+# Catch-all for customer custom status domains (requires DNS CNAME -> your server)
+https:// {
+	tls {
+		on_demand
+	}
+	encode gzip zstd
+	reverse_proxy web:3000
+}
