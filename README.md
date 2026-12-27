@@ -28,7 +28,7 @@ Upzo is an open-source uptime monitor and public status page you can self-host w
 ## Quickstart (local)
 
 ```bash
-git clone https://github.com/SachinD6/upzo.git
+git clone https://github.com/SachinD6/upzo.git#main
 cd upzo
 docker compose up --build -d
 ```
@@ -97,19 +97,20 @@ Visitors can subscribe to updates from a public status page:
 ## Remote VPC probes
 
 1. Open **Settings -> Probes -> New probe**, enter a name and region, and enable **Private VPC probe**.
-2. Copy the generated token and Docker command. The token is shown once.
-3. Run the agent on a host that can reach your Upzo URL:
+2. Copy the generated token. The token is shown once.
+3. Build and run the agent on a host that can reach your Upzo URL:
 
 ```bash
+docker build -f deploy/Dockerfile.backend -t upzo-agent https://github.com/SachinD6/upzo.git#main
 docker run -d --restart=unless-stopped \
   -e UPZO_CONTROL_PLANE_URL="https://status.example.com" \
   -e UPZO_PROBE_TOKEN="upz_probe_..." \
-  ghcr.io/sachind6/upzo:latest --probe-agent
+  upzo-agent --probe-agent
 ```
 
-The agent polls `/api/v1/probe-agent/monitors` for monitors assigned to its region, runs checks locally, and uploads results to `/api/v1/probe-agent/results`. The scheduler skips queue dispatch for regions that have private probes. Create monitors with that region in the monitor editor. Once the agent stops polling, its probe is marked offline.
+The release workflow also publishes `ghcr.io/sachind6/upzo` and `ghcr.io/sachind6/upzo-web` on pushes to `main` and tags. Make the package visibility public in GitHub if you want to pull images from GHCR instead of building locally.
 
-> The agent image is published by the included GitHub workflow on pushes to `main` and tags. For a local build, run `docker build -f deploy/Dockerfile.backend -t upzo .` and substitute `upzo` for the image name.
+The agent polls `/api/v1/probe-agent/monitors` for monitors assigned to its region, runs checks locally, and uploads results to `/api/v1/probe-agent/results`. The scheduler skips queue dispatch for regions that have private probes. Create monitors with that region in the monitor editor. Once the agent stops polling, its probe is marked offline.
 
 ## Scale mode (distributed fleet)
 

@@ -150,7 +150,8 @@ export default function SettingsPage() {
       ? window.location.origin
       : "https://status.example.com";
   const dockerRunSnippet = createdProbeToken
-    ? `docker run -d --restart=unless-stopped \\\n  -e UPZO_CONTROL_PLANE_URL="${controlPlaneURL}" \\\n  -e UPZO_PROBE_TOKEN="${createdProbeToken.token}" \\\n  ghcr.io/sachind6/upzo:latest --probe-agent`
+    ? `docker build -f deploy/Dockerfile.backend -t upzo-agent https://github.com/SachinD6/upzo.git#main\n` +
+      `docker run -d --restart=unless-stopped \\\n  -e UPZO_CONTROL_PLANE_URL="${controlPlaneURL}" \\\n  -e UPZO_PROBE_TOKEN="${createdProbeToken.token}" \\\n  upzo-agent --probe-agent`
     : "";
 
   return (
