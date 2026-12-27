@@ -17,13 +17,31 @@ export function BrandMark({
       className={cn("shrink-0", className)}
     >
       <rect width="32" height="32" rx="8.5" className="fill-ink" />
-      <path
-        d="M9.5 9.5V16.8C9.5 20.5 12.4 23.2 16 23.2C19.6 23.2 22.5 20.5 22.5 16.8V15.5"
-        stroke="var(--canvas)"
-        strokeWidth="3.6"
-        strokeLinecap="round"
+      <rect
+        x="7.5"
+        y="13"
+        width="4.4"
+        height="11"
+        rx="2.2"
+        fill="var(--canvas)"
+        fillOpacity="0.62"
       />
-      <circle cx="22.5" cy="9.7" r="2.7" fill="var(--status-up)" />
+      <rect
+        x="13.8"
+        y="9"
+        width="4.4"
+        height="15"
+        rx="2.2"
+        fill="var(--status-up)"
+      />
+      <rect
+        x="20.1"
+        y="7"
+        width="4.4"
+        height="17"
+        rx="2.2"
+        fill="var(--canvas)"
+      />
     </svg>
   );
 }
