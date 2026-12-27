@@ -23,9 +23,9 @@
 
   <!-- Brand mark -->
   <g transform="translate(72 86)">
-    <rect width="64" height="64" rx="16" fill="#F5F5F2"/>
-    <path d="M13 39H25L30 21L38 47L44 32H51" fill="none" stroke="#0B0B0A" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="51" cy="32" r="4" fill="#0D9488"/>
+    <rect width="64" height="64" rx="17" fill="#F5F5F2"/>
+    <path d="M19 19V33.6C19 41 24.8 46.4 32 46.4C39.2 46.4 45 41 45 33.6V31" fill="none" stroke="#0B0B0A" stroke-width="7.2" stroke-linecap="round"/>
+    <circle cx="45" cy="19.4" r="5.4" fill="#0D9488"/>
   </g>
 
   <text x="160" y="128" fill="#F5F5F2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="66" font-weight="700" letter-spacing="-2.5">Upzo</text>

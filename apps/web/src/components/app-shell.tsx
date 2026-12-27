@@ -22,6 +22,7 @@ import {
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/brand-mark";
+import { LandingView } from "@/components/landing/landing-view";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { CommandPalette } from "@/components/command-palette";
 import { useAuth } from "@/components/providers";
@@ -92,6 +93,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { user, refreshUser, logout } = useAuth();
   const [authChecked, setAuthChecked] = useState(false);
+  const [showLanding, setShowLanding] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -99,18 +102,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       const current = await refreshUser();
       if (!active) return;
       if (current) {
+        setShowLanding(false);
         setAuthChecked(true);
         return;
       }
+      let setupNeeded = false;
       try {
         const setup = await api.checkSetup();
         if (!active) return;
-        if (setup.needs_setup) {
-          router.replace("/setup");
-          return;
-        }
+        setupNeeded = setup.needs_setup;
+        setNeedsSetup(setupNeeded);
       } catch {
         // Backend unreachable or offline
+      }
+      if (pathname === "/") {
+        setShowLanding(true);
+        setAuthChecked(true);
+        return;
+      }
+      if (setupNeeded) {
+        router.replace("/setup");
+        return;
       }
       router.replace("/login");
     };
@@ -118,9 +130,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [refreshUser, router]);
+  }, [pathname, refreshUser, router]);
 
   if (!authChecked) {
+    if (pathname === "/") {
+      return <LandingView needsSetup={needsSetup} />;
+    }
     return (
       <div className="flex min-h-dvh bg-canvas">
         <div className="hidden md:flex w-[232px] flex-col border-r border-border bg-surface p-4 gap-4">
@@ -145,6 +160,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </div>
     );
+  }
+
+  if (showLanding) {
+    return <LandingView needsSetup={needsSetup} />;
   }
 
   return (

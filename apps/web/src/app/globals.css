@@ -245,13 +245,109 @@
   animation: upzo-overlay-in 160ms ease-out;
 }
 
+/* Landing page ambient and micro-interaction keyframes */
+@keyframes upzo-hero-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-hero-in {
+  opacity: 0;
+  animation: upzo-hero-in 650ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes upzo-signal-flow {
+  0% {
+    transform: translateX(-10%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(1000%);
+    opacity: 0;
+  }
+}
+
+.animate-signal-flow {
+  animation: upzo-signal-flow 3.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+@keyframes upzo-row-flash {
+  0% {
+    background-color: var(--status-up-soft);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.animate-row-flash {
+  animation: upzo-row-flash 1.4s ease-out;
+}
+
+@keyframes upzo-bar-grow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.animate-bar-grow {
+  transform-origin: left center;
+  animation: upzo-bar-grow 750ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes upzo-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-panel-in {
+  animation: upzo-panel-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.upzo-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 72% 58% at 50% 0%, black 35%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 72% 58% at 50% 0%, black 35%, transparent 100%);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-upzo-ping,
   .upzo-skeleton,
   .animate-drawer-in,
   .animate-fade-in,
-  .animate-overlay-in {
+  .animate-overlay-in,
+  .animate-hero-in,
+  .animate-signal-flow,
+  .animate-row-flash,
+  .animate-bar-grow,
+  .animate-panel-in {
     animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
 }
 
