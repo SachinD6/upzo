@@ -95,7 +95,7 @@ func buildDiscordPayload(ev model.AlertEvent) map[string]any {
 		color = 0x10B981
 	case "degraded":
 		color = 0xF59E0B
-	case "tls_expiring":
+	case "tls_expiring", "domain_expiring":
 		color = 0xEAB308
 	}
 	title := ev.Title

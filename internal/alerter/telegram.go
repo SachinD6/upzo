@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/SachinD6/upzo/internal/model"
+	"github.com/SachinD6/upzo/internal/store"
 )
 
 // ChatRateLimiter enforces a minimum interval between messages per chat key.
@@ -103,44 +104,7 @@ func FormatTelegramMessage(ev model.AlertEvent) (string, *InlineKeyboardMarkup) 
 		b.WriteString(escapeTelegramHTML(ev.MonitorTarget))
 		b.WriteString("</code>")
 	}
-	if len(ev.Regions) > 0 {
-		failing := 0
-		var failingNames []string
-		maxLatency := 0
-		var earliestExpiry *time.Time
-		for _, rs := range ev.Regions {
-			if !rs.Ok {
-				failing++
-				if rs.Region != "" {
-					failingNames = append(failingNames, rs.Region)
-				}
-			}
-			if rs.LatencyMs > maxLatency {
-				maxLatency = rs.LatencyMs
-			}
-			if rs.TLSExpiry != nil && (earliestExpiry == nil || rs.TLSExpiry.Before(*earliestExpiry)) {
-				t := *rs.TLSExpiry
-				earliestExpiry = &t
-			}
-		}
-		if failing > 0 {
-			b.WriteString(fmt.Sprintf("\nRegions: %d/%d failing", failing, len(ev.Regions)))
-			if len(failingNames) > 0 {
-				b.WriteString(" (")
-				b.WriteString(escapeTelegramHTML(strings.Join(failingNames, ", ")))
-				b.WriteString(")")
-			}
-		} else {
-			b.WriteString(fmt.Sprintf("\nRegions: %d/%d healthy", len(ev.Regions), len(ev.Regions)))
-		}
-		if maxLatency > 0 {
-			b.WriteString(fmt.Sprintf("\nLatency: %dms", maxLatency))
-		}
-		if earliestExpiry != nil {
-			b.WriteString("\nTLS expiry: ")
-			b.WriteString(earliestExpiry.UTC().Format("2006-01-02"))
-		}
-	}
+	appendTelegramRegionSummary(&b, ev.Regions)
 	if ev.ErrorMessage != "" {
 		b.WriteString("\nReason: ")
 		b.WriteString(escapeTelegramHTML(ev.ErrorMessage))
@@ -153,27 +117,87 @@ func FormatTelegramMessage(ev model.AlertEvent) (string, *InlineKeyboardMarkup) 
 		b.WriteString("\n")
 		b.WriteString(escapeTelegramHTML(ev.Message))
 	}
+	return b.String(), telegramDownMarkup(ev)
+}
 
-	var markup *InlineKeyboardMarkup
-	if ev.Event == "down" {
-		var row []InlineKeyboardButton
-		if ev.IncidentID != nil {
-			row = append(row, InlineKeyboardButton{
-				Text:         "Acknowledge",
-				CallbackData: "ack:" + ev.IncidentID.String(),
-			})
+func appendTelegramRegionSummary(b *strings.Builder, regions []model.RegionState) {
+	if len(regions) == 0 {
+		return
+	}
+	failing := 0
+	var failingNames []string
+	maxLatency := 0
+	var earliestExpiry *time.Time
+	for _, rs := range regions {
+		if !rs.Ok {
+			failing++
+			if rs.Region != "" {
+				failingNames = append(failingNames, rs.Region)
+			}
 		}
-		if ev.MonitorID != nil {
-			row = append(row, InlineKeyboardButton{
-				Text:         "Mute 1h",
-				CallbackData: "mute:" + ev.MonitorID.String(),
-			})
+		if rs.LatencyMs > maxLatency {
+			maxLatency = rs.LatencyMs
 		}
-		if len(row) > 0 {
-			markup = &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{row}}
+		if rs.TLSExpiry != nil && (earliestExpiry == nil || rs.TLSExpiry.Before(*earliestExpiry)) {
+			t := *rs.TLSExpiry
+			earliestExpiry = &t
 		}
 	}
-	return b.String(), markup
+	if failing > 0 {
+		b.WriteString(fmt.Sprintf("\nRegions: %d/%d failing", failing, len(regions)))
+		if len(failingNames) > 0 {
+			b.WriteString(" (")
+			b.WriteString(escapeTelegramHTML(strings.Join(failingNames, ", ")))
+			b.WriteString(")")
+		}
+	} else {
+		b.WriteString(fmt.Sprintf("\nRegions: %d/%d healthy", len(regions), len(regions)))
+	}
+	if maxLatency > 0 {
+		b.WriteString(fmt.Sprintf("\nLatency: %dms", maxLatency))
+	}
+	if earliestExpiry != nil {
+		b.WriteString("\nTLS expiry: ")
+		b.WriteString(earliestExpiry.UTC().Format("2006-01-02"))
+	}
+}
+
+func telegramDownMarkup(ev model.AlertEvent) *InlineKeyboardMarkup {
+	if ev.Event != "down" {
+		return nil
+	}
+	var row []InlineKeyboardButton
+	if ev.IncidentID != nil {
+		row = append(row, InlineKeyboardButton{
+			Text:         "Acknowledge",
+			CallbackData: "ack:" + ev.IncidentID.String(),
+		})
+	}
+	if ev.MonitorID != nil {
+		row = append(row, InlineKeyboardButton{
+			Text:         "Mute 1h",
+			CallbackData: "mute:" + ev.MonitorID.String(),
+		})
+	}
+	var keyboard [][]InlineKeyboardButton
+	if len(row) > 0 {
+		keyboard = append(keyboard, row)
+	}
+	if ev.IncidentID != nil {
+		keyboard = append(keyboard, incidentUpdateButtons(ev.IncidentID.String()))
+	}
+	if len(keyboard) == 0 {
+		return nil
+	}
+	return &InlineKeyboardMarkup{InlineKeyboard: keyboard}
+}
+
+func incidentUpdateButtons(incidentID string) []InlineKeyboardButton {
+	return []InlineKeyboardButton{
+		{Text: "Investigating", CallbackData: "upd:" + incidentID + ":investigating"},
+		{Text: "Identified", CallbackData: "upd:" + incidentID + ":identified"},
+		{Text: "Monitoring", CallbackData: "upd:" + incidentID + ":monitoring"},
+	}
 }
 
 func eventBadge(event string) string {
@@ -186,6 +210,8 @@ func eventBadge(event string) string {
 		return "🟠 DEGRADED"
 	case "tls_expiring":
 		return "🟡 TLS EXPIRING"
+	case "domain_expiring":
+		return "🟡 DOMAIN EXPIRING"
 	case "test":
 		return "🔵 TEST"
 	default:
@@ -301,6 +327,7 @@ type TelegramPoller struct {
 	Pool       *pgxpool.Pool
 	BotToken   string
 	BaseURL    string
+	AppBaseURL string
 	HTTPClient *http.Client
 	Logger     *slog.Logger
 }
@@ -434,17 +461,24 @@ func (p *TelegramPoller) handleCallback(ctx context.Context, client *http.Client
 		_ = answer("✅ Acknowledged")
 		if cq.Message != nil {
 			newText := escapeTelegramHTML(cq.Message.Text) + "\n\n✅ <i>Acknowledged via Telegram</i>"
-			if _, err := telegramAPI(ctx, client, base, p.BotToken, "editMessageText", map[string]any{
+			payload := map[string]any{
 				"chat_id":                  cq.Message.Chat.ID,
 				"message_id":               cq.Message.MessageID,
 				"text":                     newText,
 				"parse_mode":               "HTML",
 				"disable_web_page_preview": true,
-			}); err != nil {
+				"reply_markup": InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
+					incidentUpdateButtons(id.String()),
+				}},
+			}
+			if _, err := telegramAPI(ctx, client, base, p.BotToken, "editMessageText", payload); err != nil {
 				return fmt.Errorf("edit acknowledged message: %w", err)
 			}
 		}
 		return nil
+
+	case strings.HasPrefix(cq.Data, "upd:"):
+		return p.handleIncidentUpdateCallback(ctx, cq, answer)
 
 	case strings.HasPrefix(cq.Data, "mute:"):
 		idText := strings.TrimPrefix(cq.Data, "mute:")
@@ -464,6 +498,73 @@ func (p *TelegramPoller) handleCallback(ctx context.Context, client *http.Client
 	default:
 		return answer("Unknown action")
 	}
+}
+
+func incidentUpdateMessage(status model.IncidentStatus) string {
+	switch status {
+	case model.IncidentInvestigating:
+		return "We are investigating this incident."
+	case model.IncidentIdentified:
+		return "The cause of this incident has been identified."
+	case model.IncidentMonitoring:
+		return "A fix is in place and we are monitoring recovery."
+	default:
+		return "Incident status updated."
+	}
+}
+
+func (p *TelegramPoller) handleIncidentUpdateCallback(ctx context.Context, cq *telegramCallbackQuery, answer func(string) error) error {
+	parts := strings.Split(cq.Data, ":")
+	if len(parts) != 3 {
+		_ = answer("Invalid update")
+		return fmt.Errorf("upd callback: bad data %q", cq.Data)
+	}
+	id, err := uuid.Parse(parts[1])
+	if err != nil {
+		_ = answer("Invalid incident")
+		return fmt.Errorf("upd callback: %w", err)
+	}
+	status := model.IncidentStatus(parts[2])
+	switch status {
+	case model.IncidentInvestigating, model.IncidentIdentified, model.IncidentMonitoring:
+	default:
+		_ = answer("Invalid status")
+		return fmt.Errorf("upd callback: invalid status %q", parts[2])
+	}
+	if p.Pool == nil {
+		return answer("Posted " + string(status))
+	}
+	msg := incidentUpdateMessage(status)
+	inc, err := store.New(p.Pool).AddIncidentUpdate(ctx, id, status, msg, "telegram")
+	if err != nil {
+		_ = answer("Failed to post update")
+		return fmt.Errorf("upd incident: %w", err)
+	}
+	if inc.Public {
+		ids := []uuid.UUID{}
+		if inc.MonitorID != nil {
+			ids = append(ids, *inc.MonitorID)
+		}
+		NotifyStatusSubscribers(ctx, p.Pool, p.AppBaseURL, ids, SubscriberNotification{
+			Event:      "incident.updated",
+			IncidentID: inc.ID.String(),
+			MonitorID:  uuidPtrString(inc.MonitorID),
+			Title:      inc.Title,
+			Summary:    inc.Summary,
+			Status:     string(inc.Status),
+			Severity:   string(inc.Severity),
+			Message:    msg,
+			OccurredAt: time.Now().UTC(),
+		})
+	}
+	return answer("Posted " + string(status) + " update")
+}
+
+func uuidPtrString(id *uuid.UUID) string {
+	if id == nil {
+		return ""
+	}
+	return id.String()
 }
 
 func (p *TelegramPoller) muteMonitor(ctx context.Context, monitorID string, dur time.Duration) error {

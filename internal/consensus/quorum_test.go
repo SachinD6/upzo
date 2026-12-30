@@ -1,8 +1,11 @@
 package consensus
 
 import (
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/SachinD6/upzo/internal/model"
 )
@@ -257,5 +260,79 @@ func TestEvaluateQuorumHysteresisThresholds(t *testing.T) {
 	})
 	if res.NextStatus != model.StatusUp || res.ConsecutiveSuccesses != 2 {
 		t.Fatalf("second success should recover: %+v", res)
+	}
+}
+
+func BenchmarkEvaluateQuorum(b *testing.B) {
+	now := time.Now().UTC()
+	in := QuorumInput{
+		CurrentStatus: model.StatusUp,
+		RegionStates: []model.RegionState{
+			state("us-east", true, 42, time.Second, now),
+			state("eu-west", true, 55, 2*time.Second, now),
+			state("ap-south", true, 63, time.Second, now),
+		},
+		QuorumThreshold:      2,
+		MaxLatencyMs:         500,
+		FailureThreshold:     2,
+		RecoveryThreshold:    2,
+		IntervalSeconds:      60,
+		ConsecutiveSuccesses: 1,
+		Now:                  now,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		res := EvaluateQuorum(in)
+		if res.NextStatus != model.StatusUp {
+			b.Fatalf("unexpected status %s", res.NextStatus)
+		}
+	}
+}
+
+func TestEvaluateQuorumConcurrent(t *testing.T) {
+	now := time.Now().UTC()
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			states := []model.RegionState{
+				state("us-east", id%2 == 0, 40+id, time.Second, now),
+				state("eu-west", true, 55, time.Second, now),
+				state("ap-south", id%3 != 0, 70, time.Second, now),
+			}
+			for i := 0; i < 200; i++ {
+				res := EvaluateQuorum(QuorumInput{
+					CurrentStatus:     model.StatusUp,
+					RegionStates:      states,
+					QuorumThreshold:   2,
+					MaxLatencyMs:      200,
+					FailureThreshold:  2,
+					RecoveryThreshold: 2,
+					IntervalSeconds:   60,
+					Now:               now,
+				})
+				if res.NextStatus == "" {
+					t.Errorf("empty NextStatus")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestMonitorLockStripeDistribution(t *testing.T) {
+	seen := make(map[uint32]int, monitorLockStripes)
+	for i := 0; i < 1024; i++ {
+		id := uuid.New()
+		stripe := monitorLockStripe(id)
+		if stripe >= monitorLockStripes {
+			t.Fatalf("stripe out of range: %d", stripe)
+		}
+		seen[stripe]++
+	}
+	if len(seen) < monitorLockStripes/2 {
+		t.Fatalf("poor lock stripe distribution: only %d/%d stripes hit", len(seen), monitorLockStripes)
 	}
 }

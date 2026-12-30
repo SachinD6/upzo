@@ -1,4 +1,4 @@
-export type MonitorType = "http" | "tcp" | "dns" | "tls" | "heartbeat";
+export type MonitorType = "http" | "tcp" | "dns" | "tls" | "heartbeat" | "ping" | "domain";
 
 export type MonitorStatus =
   | "up"
@@ -16,7 +16,14 @@ export type IncidentStatus =
 
 export type IncidentSeverity = "minor" | "major" | "critical";
 
-export type ChannelType = "telegram" | "discord" | "slack" | "webhook" | "email";
+export type ChannelType =
+  | "telegram"
+  | "discord"
+  | "slack"
+  | "webhook"
+  | "email"
+  | "pagerduty"
+  | "opsgenie";
 
 export type OverallStatus =
   | "operational"
@@ -56,6 +63,7 @@ export interface Monitor {
   dns_record_type: string;
   dns_expected: string;
   tls_warn_days: number;
+  heartbeat_grace_seconds: number;
   heartbeat_token?: string | null;
   tags: string[];
   status: MonitorStatus;
@@ -94,6 +102,7 @@ export interface MonitorPayload {
   dns_record_type?: string;
   dns_expected?: string;
   tls_warn_days?: number;
+  heartbeat_grace_seconds?: number;
   tags?: string[];
   channel_ids?: string[];
 }
@@ -189,6 +198,7 @@ export interface MaintenanceWindow {
   monitor_ids: string[];
   starts_at: string;
   ends_at: string;
+  recurrence?: "" | "daily" | "weekly";
   active: boolean;
   created_at: string;
 }
@@ -298,8 +308,13 @@ export interface User {
   email: string;
   name: string;
   role: string;
+  totp_enabled?: boolean;
   created_at: string;
 }
+
+export type LoginResponse =
+  | { user: User; needs_2fa?: false }
+  | { needs_2fa: true; pending_token: string };
 
 export interface OverviewStats {
   total_monitors: number;

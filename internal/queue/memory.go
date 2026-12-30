@@ -198,6 +198,22 @@ func (b *memBus[T]) publish(ctx context.Context, msg T) error {
 		b.mu.Unlock()
 		return nil
 	}
+	if len(b.subs) == 1 {
+		var single *memSub[T]
+		for s := range b.subs {
+			single = s
+		}
+		b.mu.Unlock()
+		select {
+		case single.ch <- msg:
+		case <-single.done:
+		case <-b.done:
+			return ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return nil
+	}
 	subs := make([]*memSub[T], 0, len(b.subs))
 	for s := range b.subs {
 		subs = append(subs, s)

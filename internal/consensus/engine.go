@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -208,21 +209,43 @@ func countStale(states []model.RegionState, now time.Time, intervalSeconds int) 
 	return n
 }
 
+const (
+	monitorLockStripes        = 256
+	maxConcurrentNotifyFanout = 32
+)
+
 // Engine applies consensus results and manages incidents and alerts.
 type Engine struct {
 	pool       *pgxpool.Pool
 	queue      queue.Queue
 	AppBaseURL string
 	Logger     *slog.Logger
+
+	// locks serialize read-modify-write evaluation for the same monitor while
+	// letting different monitors proceed concurrently.
+	locks [monitorLockStripes]sync.Mutex
+
+	notifyOnce sync.Once
+	notifySem  chan struct{}
 }
 
 // NewEngine creates a consensus engine.
 func NewEngine(pool *pgxpool.Pool, q queue.Queue) *Engine {
 	return &Engine{
-		pool:   pool,
-		queue:  q,
-		Logger: slog.Default(),
+		pool:      pool,
+		queue:     q,
+		Logger:    slog.Default(),
+		notifySem: make(chan struct{}, maxConcurrentNotifyFanout),
 	}
+}
+
+func monitorLockStripe(id uuid.UUID) uint32 {
+	var h uint32 = 2166136261
+	for _, b := range id {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return h & (monitorLockStripes - 1)
 }
 
 type monitorRecord struct {
@@ -261,6 +284,9 @@ func (e *Engine) ProcessResult(ctx context.Context, r model.CheckResult) (Transi
 	if e.pool == nil {
 		return Transition{}, errors.New("consensus: nil pool")
 	}
+	mu := &e.locks[monitorLockStripe(r.MonitorID)]
+	mu.Lock()
+	defer mu.Unlock()
 	log := e.Logger
 	if log == nil {
 		log = slog.Default()
@@ -318,93 +344,12 @@ func (e *Engine) ProcessResult(ctx context.Context, r model.CheckResult) (Transi
 
 	// Side effects are idempotent, so run them before updating monitor status:
 	// if anything fails, the next result retries from the same old state.
-	switch {
-	case oldStatus != model.StatusDown && newStatus == model.StatusDown:
-		incidentID, err := e.openIncident(ctx, mon, r, states, eval, now)
-		if err != nil {
-			return tr, err
-		}
-		tr.IncidentID = incidentID
-		e.notifySubscribers(mon.id.String(), incidentID.String(), alerter.SubscriberNotification{
-			Event:      "incident.opened",
-			IncidentID: incidentID.String(),
-			MonitorID:  mon.id.String(),
-			Title:      fmt.Sprintf("%s is down", mon.name),
-			Summary:    firstNonEmpty(r.ErrorMessage, fmt.Sprintf("%d regions failing quorum", eval.FailingRegions)),
-			Status:     "investigating",
-			Severity:   "major",
-			OccurredAt: now,
-		})
-		alerted, err := e.emitAlerts(ctx, mon, r, "down", &incidentID,
-			fmt.Sprintf("Monitor %s is down", mon.name),
-			firstNonEmpty(r.ErrorMessage, fmt.Sprintf("%d regions failing quorum", eval.FailingRegions)),
-			0, states,
-			fmt.Sprintf("incident:%s:down", incidentID.String()))
-		if err != nil {
-			log.Warn("consensus down alert failed", "monitor_id", mon.id, "err", err)
-		}
-		tr.Alerted = alerted
-		e.refreshActiveIncidents(ctx)
-	case newStatus == model.StatusUp && oldStatus != model.StatusUp:
-		incidentID, durationSec, err := e.resolveIncidents(ctx, mon.id, now)
-		if err != nil {
-			return tr, err
-		}
-		if incidentID != uuid.Nil {
-			tr.IncidentID = incidentID
-			e.notifySubscribers(mon.id.String(), incidentID.String(), alerter.SubscriberNotification{
-				Event:      "incident.resolved",
-				IncidentID: incidentID.String(),
-				MonitorID:  mon.id.String(),
-				Title:      fmt.Sprintf("Monitor %s recovered", mon.name),
-				Summary:    fmt.Sprintf("Recovered after %s", formatDuration(time.Duration(durationSec)*time.Second)),
-				Status:     "resolved",
-				Severity:   "major",
-				OccurredAt: now,
-			})
-			alerted, aerr := e.emitAlerts(ctx, mon, r, "recovered", &incidentID,
-				fmt.Sprintf("Monitor %s recovered", mon.name),
-				fmt.Sprintf("Recovered after %s", formatDuration(time.Duration(durationSec)*time.Second)),
-				durationSec, states,
-				fmt.Sprintf("incident:%s:recovered", incidentID.String()))
-			if aerr != nil {
-				log.Warn("consensus recovery alert failed", "monitor_id", mon.id, "err", aerr)
-			}
-			tr.Alerted = alerted
-		}
-		e.refreshActiveIncidents(ctx)
-	case oldStatus != model.StatusDegraded && oldStatus != model.StatusDown && newStatus == model.StatusDegraded:
-		key := fmt.Sprintf("monitor:%s:degraded:%s", mon.id.String(), now.Truncate(time.Hour).Format("2006010215"))
-		alerted, aerr := e.emitAlerts(ctx, mon, r, "degraded", nil,
-			fmt.Sprintf("Monitor %s is degraded", mon.name),
-			firstNonEmpty(r.ErrorMessage, "Partial regional degradation or elevated latency"),
-			0, states, key)
-		if aerr != nil {
-			log.Warn("consensus degraded alert failed", "monitor_id", mon.id, "err", aerr)
-		}
-		tr.Alerted = alerted
+	if err := e.applyStatusTransition(ctx, log, &tr, mon, r, states, eval, now); err != nil {
+		return tr, err
 	}
 
-	if newStatus != model.StatusDown && newStatus != model.StatusMaintenance && newStatus != model.StatusPaused {
-		if r.TLSExpiry != nil {
-			warnDays := mon.tlsWarnDays
-			if warnDays <= 0 {
-				warnDays = 14
-			}
-			if time.Until(*r.TLSExpiry) < time.Duration(warnDays)*24*time.Hour {
-				key := fmt.Sprintf("monitor:%s:tls_expiring:%s", mon.id.String(), r.TLSExpiry.UTC().Format("20060102"))
-				alerted, aerr := e.emitAlerts(ctx, mon, r, "tls_expiring", nil,
-					fmt.Sprintf("TLS certificate for %s expires soon", mon.name),
-					fmt.Sprintf("Certificate expires at %s", r.TLSExpiry.UTC().Format(time.RFC3339)),
-					0, states, key)
-				if aerr != nil {
-					log.Warn("consensus tls_expiring alert failed", "monitor_id", mon.id, "err", aerr)
-				}
-				if alerted {
-					tr.Alerted = true
-				}
-			}
-		}
+	if e.maybeExpiryAlert(ctx, log, mon, r, newStatus, states) {
+		tr.Alerted = true
 	}
 
 	if err := e.updateMonitor(ctx, r, mon.id, eval); err != nil {
@@ -483,17 +428,31 @@ func filterConfiguredRegions(states []model.RegionState, mon monitorRecord) []mo
 }
 
 func (e *Engine) isInMaintenance(ctx context.Context, monitorID uuid.UUID) (bool, error) {
-	var active bool
-	err := e.pool.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM maintenance_windows
-			WHERE starts_at <= now() AND ends_at > now()
-			  AND (cardinality(monitor_ids) = 0 OR $1 = ANY(monitor_ids))
-		)`, monitorID).Scan(&active)
+	rows, err := e.pool.Query(ctx, `
+		SELECT starts_at, ends_at, recurrence
+		FROM maintenance_windows
+		WHERE starts_at <= now()
+		  AND (recurrence <> '' OR ends_at > now())
+		  AND (cardinality(monitor_ids) = 0 OR $1 = ANY(monitor_ids))`, monitorID)
 	if err != nil {
 		return false, fmt.Errorf("consensus: check maintenance: %w", err)
 	}
-	return active, nil
+	defer rows.Close()
+	now := time.Now().UTC()
+	for rows.Next() {
+		var startsAt, endsAt time.Time
+		var recurrence string
+		if err := rows.Scan(&startsAt, &endsAt, &recurrence); err != nil {
+			return false, fmt.Errorf("consensus: scan maintenance: %w", err)
+		}
+		if model.MaintenanceWindowActive(startsAt, endsAt, recurrence, now) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("consensus: check maintenance: %w", err)
+	}
+	return false, nil
 }
 
 func (e *Engine) loadRegionStates(ctx context.Context, monitorID uuid.UUID) ([]model.RegionState, error) {
@@ -527,6 +486,118 @@ func (e *Engine) loadRegionStates(ctx context.Context, monitorID uuid.UUID) ([]m
 		return nil, fmt.Errorf("consensus: iterate region states: %w", err)
 	}
 	return out, nil
+}
+
+func (e *Engine) applyStatusTransition(ctx context.Context, log *slog.Logger, tr *Transition, mon monitorRecord, r model.CheckResult, states []model.RegionState, eval QuorumResult, now time.Time) error {
+	oldStatus, newStatus := tr.OldStatus, tr.NewStatus
+	switch {
+	case oldStatus != model.StatusDown && newStatus == model.StatusDown:
+		return e.handleDownTransition(ctx, log, tr, mon, r, states, eval, now)
+	case newStatus == model.StatusUp && oldStatus != model.StatusUp:
+		return e.handleRecoveryTransition(ctx, log, tr, mon, r, states, now)
+	case oldStatus != model.StatusDegraded && oldStatus != model.StatusDown && newStatus == model.StatusDegraded:
+		key := fmt.Sprintf("monitor:%s:degraded:%s", mon.id.String(), now.Truncate(time.Hour).Format("2006010215"))
+		alerted, aerr := e.emitAlerts(ctx, mon, r, "degraded", nil,
+			fmt.Sprintf("Monitor %s is degraded", mon.name),
+			firstNonEmpty(r.ErrorMessage, "Partial regional degradation or elevated latency"),
+			0, states, key)
+		if aerr != nil {
+			log.Warn("consensus degraded alert failed", "monitor_id", mon.id, "err", aerr)
+		}
+		tr.Alerted = alerted
+	}
+	return nil
+}
+
+func (e *Engine) handleDownTransition(ctx context.Context, log *slog.Logger, tr *Transition, mon monitorRecord, r model.CheckResult, states []model.RegionState, eval QuorumResult, now time.Time) error {
+	incidentID, err := e.openIncident(ctx, mon, r, states, eval, now)
+	if err != nil {
+		return err
+	}
+	tr.IncidentID = incidentID
+	summary := firstNonEmpty(r.ErrorMessage, fmt.Sprintf("%d regions failing quorum", eval.FailingRegions))
+	e.notifySubscribers(mon.id.String(), incidentID.String(), alerter.SubscriberNotification{
+		Event:      "incident.opened",
+		IncidentID: incidentID.String(),
+		MonitorID:  mon.id.String(),
+		Title:      fmt.Sprintf("%s is down", mon.name),
+		Summary:    summary,
+		Status:     "investigating",
+		Severity:   "major",
+		OccurredAt: now,
+	})
+	alerted, err := e.emitAlerts(ctx, mon, r, "down", &incidentID,
+		fmt.Sprintf("Monitor %s is down", mon.name), summary, 0, states,
+		fmt.Sprintf("incident:%s:down", incidentID.String()))
+	if err != nil {
+		log.Warn("consensus down alert failed", "monitor_id", mon.id, "err", err)
+	}
+	tr.Alerted = alerted
+	e.refreshActiveIncidents(ctx)
+	return nil
+}
+
+func (e *Engine) handleRecoveryTransition(ctx context.Context, log *slog.Logger, tr *Transition, mon monitorRecord, r model.CheckResult, states []model.RegionState, now time.Time) error {
+	incidentID, durationSec, err := e.resolveIncidents(ctx, mon.id, now)
+	if err != nil {
+		return err
+	}
+	if incidentID == uuid.Nil {
+		e.refreshActiveIncidents(ctx)
+		return nil
+	}
+	tr.IncidentID = incidentID
+	summary := fmt.Sprintf("Recovered after %s", formatDuration(time.Duration(durationSec)*time.Second))
+	e.notifySubscribers(mon.id.String(), incidentID.String(), alerter.SubscriberNotification{
+		Event:      "incident.resolved",
+		IncidentID: incidentID.String(),
+		MonitorID:  mon.id.String(),
+		Title:      fmt.Sprintf("Monitor %s recovered", mon.name),
+		Summary:    summary,
+		Status:     "resolved",
+		Severity:   "major",
+		OccurredAt: now,
+	})
+	alerted, aerr := e.emitAlerts(ctx, mon, r, "recovered", &incidentID,
+		fmt.Sprintf("Monitor %s recovered", mon.name), summary, durationSec, states,
+		fmt.Sprintf("incident:%s:recovered", incidentID.String()))
+	if aerr != nil {
+		log.Warn("consensus recovery alert failed", "monitor_id", mon.id, "err", aerr)
+	}
+	tr.Alerted = alerted
+	e.refreshActiveIncidents(ctx)
+	return nil
+}
+
+func (e *Engine) maybeExpiryAlert(ctx context.Context, log *slog.Logger, mon monitorRecord, r model.CheckResult, newStatus model.MonitorStatus, states []model.RegionState) bool {
+	if r.TLSExpiry == nil || newStatus == model.StatusDown || newStatus == model.StatusMaintenance || newStatus == model.StatusPaused {
+		return false
+	}
+	warnDays := mon.tlsWarnDays
+	if warnDays <= 0 {
+		warnDays = 14
+	}
+	if time.Until(*r.TLSExpiry) >= time.Duration(warnDays)*24*time.Hour {
+		return false
+	}
+	event, title, message := expiryAlert(mon, *r.TLSExpiry)
+	key := fmt.Sprintf("monitor:%s:%s:%s", mon.id.String(), event, r.TLSExpiry.UTC().Format("20060102"))
+	alerted, aerr := e.emitAlerts(ctx, mon, r, event, nil, title, message, 0, states, key)
+	if aerr != nil {
+		log.Warn("consensus expiry alert failed", "monitor_id", mon.id, "event", event, "err", aerr)
+	}
+	return alerted
+}
+
+func expiryAlert(mon monitorRecord, expiry time.Time) (event, title, message string) {
+	if mon.typ == string(model.MonitorDomain) {
+		return "domain_expiring",
+			fmt.Sprintf("Domain %s expires soon", mon.name),
+			fmt.Sprintf("Domain expires at %s", expiry.UTC().Format(time.RFC3339))
+	}
+	return "tls_expiring",
+		fmt.Sprintf("TLS certificate for %s expires soon", mon.name),
+		fmt.Sprintf("Certificate expires at %s", expiry.UTC().Format(time.RFC3339))
 }
 
 func mergeResultState(states []model.RegionState, r model.CheckResult, now time.Time) []model.RegionState {
@@ -804,13 +875,21 @@ func (e *Engine) notifySubscribers(monitorID, incidentID string, n alerter.Subsc
 	if e.pool == nil {
 		return
 	}
+	e.notifyOnce.Do(func() {
+		if e.notifySem == nil {
+			e.notifySem = make(chan struct{}, maxConcurrentNotifyFanout)
+		}
+	})
 	ids := []uuid.UUID{}
 	if parsed, err := uuid.Parse(monitorID); err == nil {
 		ids = append(ids, parsed)
 	}
 	base := e.AppBaseURL
 	pool := e.pool
+	sem := e.notifySem
 	go func() {
+		sem <- struct{}{}
+		defer func() { <-sem }()
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		alerter.NotifyStatusSubscribers(ctx, pool, base, ids, n)

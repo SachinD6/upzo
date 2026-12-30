@@ -29,14 +29,19 @@ type cacheEntry struct {
 	refreshing bool
 }
 
+// DefaultStatusCacheMaxEntries bounds the slug cache so random 404 probes
+// and bot scans cannot grow it without limit.
+const DefaultStatusCacheMaxEntries = 1000
+
 // StatusCache provides an in-memory stale-while-revalidate cache for public status pages.
 // When the origin loader fails (e.g. database restart or outage), stale entries are served
 // gracefully with Stale=true and X-Upzo-Cache: STALE.
 type StatusCache struct {
-	mu      sync.RWMutex
-	entries map[string]*cacheEntry
-	ttl     time.Duration
-	nowFn   func() time.Time
+	mu         sync.RWMutex
+	entries    map[string]*cacheEntry
+	ttl        time.Duration
+	maxEntries int
+	nowFn      func() time.Time
 }
 
 // NewStatusCache creates a StatusCache with the given fresh TTL.
@@ -45,9 +50,10 @@ func NewStatusCache(ttl time.Duration) *StatusCache {
 		ttl = 15 * time.Second
 	}
 	return &StatusCache{
-		entries: make(map[string]*cacheEntry),
-		ttl:     ttl,
-		nowFn:   func() time.Time { return time.Now().UTC() },
+		entries:    make(map[string]*cacheEntry),
+		ttl:        ttl,
+		maxEntries: DefaultStatusCacheMaxEntries,
+		nowFn:      func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -90,7 +96,9 @@ func (c *StatusCache) GetOrLoad(
 		return hitRaw, hitETag, CacheStale, nil
 	}
 
-	// Cache miss: load synchronously.
+	// Cache miss: load synchronously. Errors (including 404/not-found from
+	// the store) are never cached, so probes for random slugs cannot fill
+	// the cache or pin a negative result.
 	payload, loadErr := loader(ctx)
 	if loadErr != nil {
 		return nil, "", CacheMiss, loadErr
@@ -154,6 +162,10 @@ func (c *StatusCache) store(slug string, payload model.PublicStatusPayload) []by
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
 
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[slug]; !exists {
+		c.evictLocked(now)
+	}
 	c.entries[slug] = &cacheEntry{
 		payload:   payload,
 		rawJSON:   raw,
@@ -161,8 +173,40 @@ func (c *StatusCache) store(slug string, payload model.PublicStatusPayload) []by
 		cachedAt:  now,
 		expiresAt: now.Add(c.ttl),
 	}
-	c.mu.Unlock()
 	return raw
+}
+
+// evictLocked makes room for a new slug: expired entries first, then the
+// oldest cachedAt entries until under the bound. Caller holds mu.
+func (c *StatusCache) evictLocked(now time.Time) {
+	max := c.maxEntries
+	if max <= 0 {
+		max = DefaultStatusCacheMaxEntries
+	}
+	for len(c.entries) >= max {
+		evicted := false
+		for slug, e := range c.entries {
+			if !now.Before(e.expiresAt) && !e.refreshing {
+				delete(c.entries, slug)
+				evicted = true
+				break
+			}
+		}
+		if evicted {
+			continue
+		}
+		var oldestSlug string
+		var oldest time.Time
+		for slug, e := range c.entries {
+			if oldestSlug == "" || e.cachedAt.Before(oldest) {
+				oldestSlug, oldest = slug, e.cachedAt
+			}
+		}
+		if oldestSlug == "" {
+			return
+		}
+		delete(c.entries, oldestSlug)
+	}
 }
 
 func (c *StatusCache) etagOf(slug string) string {

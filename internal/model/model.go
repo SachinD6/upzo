@@ -16,6 +16,8 @@ const (
 	MonitorDNS       MonitorType = "dns"
 	MonitorTLS       MonitorType = "tls"
 	MonitorHeartbeat MonitorType = "heartbeat"
+	MonitorPing      MonitorType = "ping"
+	MonitorDomain    MonitorType = "domain"
 )
 
 // MonitorStatus defines the canonical lifecycle states for a monitor.
@@ -53,11 +55,13 @@ const (
 type ChannelType string
 
 const (
-	ChannelTelegram ChannelType = "telegram"
-	ChannelDiscord  ChannelType = "discord"
-	ChannelSlack    ChannelType = "slack"
-	ChannelWebhook  ChannelType = "webhook"
-	ChannelEmail    ChannelType = "email"
+	ChannelTelegram  ChannelType = "telegram"
+	ChannelDiscord   ChannelType = "discord"
+	ChannelSlack     ChannelType = "slack"
+	ChannelWebhook   ChannelType = "webhook"
+	ChannelEmail     ChannelType = "email"
+	ChannelPagerDuty ChannelType = "pagerduty"
+	ChannelOpsgenie  ChannelType = "opsgenie"
 )
 
 // Assertions defines HTTP/API check expectations.
@@ -73,45 +77,46 @@ type Assertions struct {
 
 // Monitor is the core configuration and latest state record.
 type Monitor struct {
-	ID                   uuid.UUID         `json:"id"`
-	Slug                 string            `json:"slug"`
-	Name                 string            `json:"name"`
-	Type                 MonitorType       `json:"type"`
-	Target               string            `json:"target"`
-	Method               string            `json:"method"`
-	Headers              map[string]string `json:"headers"`
-	Body                 string            `json:"body"`
-	IntervalSeconds      int               `json:"interval_seconds"`
-	TimeoutMs            int               `json:"timeout_ms"`
-	Assertions           Assertions        `json:"assertions"`
-	Regions              []string          `json:"regions"`
-	QuorumThreshold      int               `json:"quorum_threshold"`
-	FailureThreshold     int               `json:"failure_threshold"`
-	RecoveryThreshold    int               `json:"recovery_threshold"`
-	FollowRedirects      bool              `json:"follow_redirects"`
-	VerifyTLS            bool              `json:"verify_tls"`
-	DNSRecordType        string            `json:"dns_record_type"`
-	DNSExpected          string            `json:"dns_expected"`
-	TLSWarnDays          int               `json:"tls_warn_days"`
-	HeartbeatToken       *string           `json:"heartbeat_token,omitempty"`
-	Tags                 []string          `json:"tags"`
-	Status               MonitorStatus     `json:"status"`
-	Paused               bool              `json:"paused"`
-	ConsecutiveFailures  int               `json:"consecutive_failures"`
-	ConsecutiveSuccesses int               `json:"consecutive_successes"`
-	LastCheckedAt        *time.Time        `json:"last_checked_at"`
-	LastLatencyMs        *int              `json:"last_latency_ms"`
-	LastError            string            `json:"last_error"`
-	LastTLSExpiry        *time.Time        `json:"last_tls_expiry"`
-	NextRunAt            time.Time         `json:"next_run_at"`
-	LeaseOwner           *string           `json:"-"`
-	LeaseUntil           *time.Time        `json:"-"`
-	LeaseFence           int64             `json:"-"`
-	ChannelIDs           []uuid.UUID       `json:"channel_ids,omitempty"`
-	Uptime24h            float64           `json:"uptime_24h,omitempty"`
-	Uptime30d            float64           `json:"uptime_30d,omitempty"`
-	CreatedAt            time.Time         `json:"created_at"`
-	UpdatedAt            time.Time         `json:"updated_at"`
+	ID                    uuid.UUID         `json:"id"`
+	Slug                  string            `json:"slug"`
+	Name                  string            `json:"name"`
+	Type                  MonitorType       `json:"type"`
+	Target                string            `json:"target"`
+	Method                string            `json:"method"`
+	Headers               map[string]string `json:"headers"`
+	Body                  string            `json:"body"`
+	IntervalSeconds       int               `json:"interval_seconds"`
+	TimeoutMs             int               `json:"timeout_ms"`
+	Assertions            Assertions        `json:"assertions"`
+	Regions               []string          `json:"regions"`
+	QuorumThreshold       int               `json:"quorum_threshold"`
+	FailureThreshold      int               `json:"failure_threshold"`
+	RecoveryThreshold     int               `json:"recovery_threshold"`
+	FollowRedirects       bool              `json:"follow_redirects"`
+	VerifyTLS             bool              `json:"verify_tls"`
+	DNSRecordType         string            `json:"dns_record_type"`
+	DNSExpected           string            `json:"dns_expected"`
+	TLSWarnDays           int               `json:"tls_warn_days"`
+	HeartbeatGraceSeconds int               `json:"heartbeat_grace_seconds"`
+	HeartbeatToken        *string           `json:"heartbeat_token,omitempty"`
+	Tags                  []string          `json:"tags"`
+	Status                MonitorStatus     `json:"status"`
+	Paused                bool              `json:"paused"`
+	ConsecutiveFailures   int               `json:"consecutive_failures"`
+	ConsecutiveSuccesses  int               `json:"consecutive_successes"`
+	LastCheckedAt         *time.Time        `json:"last_checked_at"`
+	LastLatencyMs         *int              `json:"last_latency_ms"`
+	LastError             string            `json:"last_error"`
+	LastTLSExpiry         *time.Time        `json:"last_tls_expiry"`
+	NextRunAt             time.Time         `json:"next_run_at"`
+	LeaseOwner            *string           `json:"-"`
+	LeaseUntil            *time.Time        `json:"-"`
+	LeaseFence            int64             `json:"-"`
+	ChannelIDs            []uuid.UUID       `json:"channel_ids,omitempty"`
+	Uptime24h             float64           `json:"uptime_24h,omitempty"`
+	Uptime30d             float64           `json:"uptime_30d,omitempty"`
+	CreatedAt             time.Time         `json:"created_at"`
+	UpdatedAt             time.Time         `json:"updated_at"`
 }
 
 // CheckTask is dispatched from the scheduler to probe workers.
@@ -235,8 +240,42 @@ type MaintenanceWindow struct {
 	MonitorIDs []uuid.UUID `json:"monitor_ids"`
 	StartsAt   time.Time   `json:"starts_at"`
 	EndsAt     time.Time   `json:"ends_at"`
+	Recurrence string      `json:"recurrence"`
 	Active     bool        `json:"active"`
 	CreatedAt  time.Time   `json:"created_at"`
+}
+
+// MaintenanceWindowActive reports whether a window covers now.
+// Empty recurrence is a one-shot [starts_at, ends_at) interval.
+// daily repeats every 24h from starts_at for the same duration; weekly every 7d.
+func MaintenanceWindowActive(startsAt, endsAt time.Time, recurrence string, now time.Time) bool {
+	if !endsAt.After(startsAt) || now.Before(startsAt) {
+		return false
+	}
+	duration := endsAt.Sub(startsAt)
+	var period time.Duration
+	switch recurrence {
+	case "daily":
+		period = 24 * time.Hour
+	case "weekly":
+		period = 7 * 24 * time.Hour
+	default:
+		return now.Before(endsAt)
+	}
+	if duration >= period {
+		return true
+	}
+	return now.Sub(startsAt)%period < duration
+}
+
+// ValidMaintenanceRecurrence reports whether recurrence is ”, daily, or weekly.
+func ValidMaintenanceRecurrence(recurrence string) bool {
+	switch recurrence {
+	case "", "daily", "weekly":
+		return true
+	default:
+		return false
+	}
 }
 
 // NotificationChannel represents a configured alerting destination.
@@ -260,7 +299,7 @@ type AlertEvent struct {
 	MonitorID      *uuid.UUID      `json:"monitor_id,omitempty"`
 	MonitorName    string          `json:"monitor_name"`
 	MonitorTarget  string          `json:"monitor_target"`
-	Event          string          `json:"event"` // down | recovered | degraded | tls_expiring | test
+	Event          string          `json:"event"` // down | recovered | degraded | tls_expiring | domain_expiring | test
 	Title          string          `json:"title"`
 	Message        string          `json:"message"`
 	ErrorMessage   string          `json:"error_message,omitempty"`
@@ -335,11 +374,12 @@ type ProbeNode struct {
 
 // User represents an authenticated dashboard user.
 type User struct {
-	ID        uuid.UUID `json:"id"`
-	Email     string    `json:"email"`
-	Name      string    `json:"name"`
-	Role      string    `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          uuid.UUID `json:"id"`
+	Email       string    `json:"email"`
+	Name        string    `json:"name"`
+	Role        string    `json:"role"`
+	TOTPEnabled bool      `json:"totp_enabled"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // OverviewStats powers the main dashboard KPI strip.

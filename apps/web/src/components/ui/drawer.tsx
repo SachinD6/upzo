@@ -4,23 +4,27 @@ import { useEffect } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
+export interface DrawerProps {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  description?: string;
+  badge?: React.ReactNode;
+  children: React.ReactNode;
+  footer?: React.ReactNode;
+  widthClass?: string;
+}
+
 export function Drawer({
   open,
   onClose,
   title,
   description,
+  badge,
   children,
   footer,
   widthClass = "max-w-xl",
-}: {
-  open: boolean;
-  onClose: () => void;
-  title: string;
-  description?: string;
-  children: React.ReactNode;
-  footer?: React.ReactNode;
-  widthClass?: string;
-}) {
+}: DrawerProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -39,28 +43,31 @@ export function Drawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end"
+      className="fixed inset-0 z-50 flex justify-end sm:p-2.5"
       role="dialog"
       aria-modal="true"
       aria-label={title}
     >
       <div
-        className="fixed inset-0 bg-black/35 dark:bg-black/60 backdrop-blur-[1px] animate-overlay-in"
+        className="fixed inset-0 bg-black/30 dark:bg-black/65 backdrop-blur-[2px] animate-overlay-in"
         onClick={onClose}
       />
       <div
         className={cn(
-          "relative z-10 flex h-full w-full flex-col border-l border-border bg-surface shadow-[var(--shadow-lg)] animate-drawer-in",
+          "relative z-10 flex h-full w-full flex-col overflow-hidden border-l sm:border border-border bg-surface sm:rounded-2xl shadow-[var(--shadow-lg)] animate-drawer-in",
           widthClass,
         )}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border px-5 py-4">
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-border bg-surface px-5 sm:px-6 py-4">
           <div className="min-w-0">
-            <h2 className="text-[15px] font-semibold tracking-tight text-ink">
-              {title}
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-ink leading-5">
+                {title}
+              </h2>
+              {badge}
+            </div>
             {description && (
-              <p className="mt-0.5 text-xs text-secondary leading-5">
+              <p className="mt-1 text-[12.5px] text-secondary leading-5">
                 {description}
               </p>
             )}
@@ -69,16 +76,18 @@ export function Drawer({
             type="button"
             onClick={onClose}
             aria-label="Close drawer"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-subtle hover:text-ink transition-colors cursor-pointer"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent text-muted hover:border-border hover:bg-subtle hover:text-ink transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
           >
             <X className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-5">{children}</div>
+        <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5">
+          {children}
+        </div>
 
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-border bg-canvas/60 px-5 py-3.5">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border bg-subtle/40 px-5 sm:px-6 py-3.5">
             {footer}
           </div>
         )}

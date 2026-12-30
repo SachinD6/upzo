@@ -235,6 +235,10 @@ func (a *Alerter) sendToChannel(ctx context.Context, ch model.NotificationChanne
 		return a.sendWebhook(ctx, ch.Type, ch.Config, ev)
 	case model.ChannelEmail:
 		return sendEmail(ctx, ch.Config, ev)
+	case model.ChannelPagerDuty:
+		return a.sendPagerDuty(ctx, ch.Config, ev)
+	case model.ChannelOpsgenie:
+		return a.sendOpsgenie(ctx, ch.Config, ev)
 	default:
 		return fmt.Errorf("alerter: unsupported channel type %q", ch.Type)
 	}

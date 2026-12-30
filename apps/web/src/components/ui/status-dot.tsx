@@ -2,17 +2,19 @@ import { cn } from "@/lib/utils";
 import { getMonitorStatusMeta } from "@/lib/status";
 import type { MonitorStatus } from "@/lib/types";
 
+export interface StatusDotProps {
+  status?: MonitorStatus | string;
+  pulse?: boolean;
+  size?: "xs" | "sm" | "md";
+  className?: string;
+}
+
 export function StatusDot({
   status,
   pulse,
   size = "sm",
   className,
-}: {
-  status?: MonitorStatus | string;
-  pulse?: boolean;
-  size?: "xs" | "sm" | "md";
-  className?: string;
-}) {
+}: StatusDotProps) {
   const meta = getMonitorStatusMeta(status);
   const shouldPulse = pulse ?? (status === "down" || status === "degraded");
   const sizeClass =
@@ -24,20 +26,37 @@ export function StatusDot({
 
   return (
     <span
-      className={cn("relative inline-flex shrink-0 items-center justify-center", sizeClass, className)}
+      className={cn(
+        "relative inline-flex shrink-0 items-center justify-center",
+        sizeClass,
+        className,
+      )}
       aria-label={meta.label}
     >
       {shouldPulse && (
         <span
+          aria-hidden="true"
           className={cn(
             "absolute inline-flex h-full w-full rounded-full opacity-75 animate-upzo-ping",
             meta.dotColor,
           )}
         />
       )}
-      <span className={cn("relative inline-flex rounded-full h-full w-full", meta.dotColor)} />
+      <span
+        className={cn(
+          "relative inline-flex h-full w-full rounded-full",
+          meta.dotColor,
+        )}
+      />
     </span>
   );
+}
+
+export interface StatusPillProps {
+  status?: MonitorStatus | string;
+  label?: string;
+  className?: string;
+  pulse?: boolean;
 }
 
 export function StatusPill({
@@ -45,17 +64,12 @@ export function StatusPill({
   label,
   className,
   pulse,
-}: {
-  status?: MonitorStatus | string;
-  label?: string;
-  className?: string;
-  pulse?: boolean;
-}) {
+}: StatusPillProps) {
   const meta = getMonitorStatusMeta(status);
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap",
+        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium leading-4 tracking-[0.005em] whitespace-nowrap transition-colors duration-150",
         meta.bgColor,
         meta.borderColor,
         meta.textColor,

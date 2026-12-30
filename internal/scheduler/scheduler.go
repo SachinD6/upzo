@@ -23,11 +23,12 @@ import (
 
 // Config tunes the scheduler loop and lease behaviour.
 type Config struct {
-	NodeID        string
-	Interval      time.Duration
-	BatchSize     int
-	LeaseTTL      time.Duration
-	DefaultRegion string
+	NodeID            string
+	Interval          time.Duration
+	BatchSize         int
+	MaxBatchesPerTick int
+	LeaseTTL          time.Duration
+	DefaultRegion     string
 }
 
 // Scheduler claims due monitors across nodes and dispatches CheckTasks.
@@ -39,6 +40,13 @@ type Scheduler struct {
 
 	leaseMu   sync.Mutex
 	lastLease time.Time
+
+	// Optional unexported hooks used by unit tests to exercise TickOnce
+	// batch-draining logic without a live PostgreSQL server.
+	heartbeatFn      func(ctx context.Context) error
+	privateRegionsFn func(ctx context.Context) (map[string]bool, error)
+	dispatchDueFn    func(ctx context.Context, privateRegions map[string]bool) (int, error)
+	staleHeartbeatFn func(ctx context.Context) (int, error)
 }
 
 // NewScheduler creates a scheduler with defaults applied.
@@ -55,6 +63,9 @@ func NewScheduler(pool *pgxpool.Pool, q queue.Queue, cfg Config) *Scheduler {
 	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 200
+	}
+	if cfg.MaxBatchesPerTick <= 0 {
+		cfg.MaxBatchesPerTick = 10
 	}
 	if cfg.LeaseTTL <= 0 {
 		cfg.LeaseTTL = 15 * time.Second
@@ -104,29 +115,75 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
-// TickOnce claims and dispatches one batch of due monitors plus stale
-// heartbeat monitors. It is safe to call directly in tests.
+// TickOnce claims and dispatches due monitors plus stale heartbeat monitors,
+// draining up to MaxBatchesPerTick full batches per tick. Safe to call in tests.
 func (s *Scheduler) TickOnce(ctx context.Context) error {
-	if s.pool == nil || s.queue == nil {
+	if (s.pool == nil || s.queue == nil) && s.dispatchDueFn == nil {
 		return errors.New("scheduler: nil pool or queue")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.heartbeatLease(ctx); err != nil && ctx.Err() == nil {
-		slog.Warn("scheduler lease heartbeat failed", "node_id", s.cfg.NodeID, "err", err)
+	log := s.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	heartbeat := s.heartbeatLease
+	if s.heartbeatFn != nil {
+		heartbeat = s.heartbeatFn
+	}
+	if err := heartbeat(ctx); err != nil && ctx.Err() == nil {
+		log.Warn("scheduler lease heartbeat failed", "node_id", s.cfg.NodeID, "err", err)
 	}
 	var errs []error
-	privateRegions, err := s.privateProbeRegions(ctx)
+	loadPrivateRegions := s.privateProbeRegions
+	if s.privateRegionsFn != nil {
+		loadPrivateRegions = s.privateRegionsFn
+	}
+	privateRegions, err := loadPrivateRegions(ctx)
 	if err != nil {
 		errs = append(errs, err)
 		privateRegions = map[string]bool{}
 	}
-	if err := s.dispatchDueMonitors(ctx, privateRegions); err != nil {
-		errs = append(errs, err)
+	// Drain backlog over several batches per tick, bounded so shutdown and
+	// other scheduler duties are never starved.
+	maxBatches := s.cfg.MaxBatchesPerTick
+	if maxBatches <= 0 {
+		maxBatches = 10
 	}
-	if err := s.checkStaleHeartbeats(ctx); err != nil {
-		errs = append(errs, err)
+	dispatchDue := s.dispatchDueMonitors
+	if s.dispatchDueFn != nil {
+		dispatchDue = s.dispatchDueFn
+	}
+	for i := 0; i < maxBatches; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		claimed, err := dispatchDue(ctx, privateRegions)
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if claimed < s.cfg.BatchSize {
+			break
+		}
+	}
+	checkStale := s.checkStaleHeartbeats
+	if s.staleHeartbeatFn != nil {
+		checkStale = s.staleHeartbeatFn
+	}
+	for i := 0; i < maxBatches; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		claimed, err := checkStale(ctx)
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if claimed < s.cfg.BatchSize {
+			break
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -198,7 +255,7 @@ func (s *Scheduler) privateProbeRegions(ctx context.Context) (map[string]bool, e
 	return out, rows.Err()
 }
 
-func (s *Scheduler) dispatchDueMonitors(ctx context.Context, privateRegions map[string]bool) error {
+func (s *Scheduler) dispatchDueMonitors(ctx context.Context, privateRegions map[string]bool) (int, error) {
 	rows, err := s.pool.Query(ctx, `
 		WITH due AS (
 			SELECT m.id, m.next_run_at AS due_at
@@ -228,11 +285,11 @@ func (s *Scheduler) dispatchDueMonitors(ctx context.Context, privateRegions map[
 		          m.tls_warn_days, m.lease_fence, m.next_run_at, due.due_at`,
 		s.cfg.BatchSize, s.cfg.NodeID, s.cfg.LeaseTTL.Seconds())
 	if err != nil {
-		return fmt.Errorf("claim due monitors: %w", err)
+		return 0, fmt.Errorf("claim due monitors: %w", err)
 	}
 	monitors, err := pgx.CollectRows(rows, scanClaimedMonitor)
 	if err != nil {
-		return fmt.Errorf("scan claimed monitors: %w", err)
+		return 0, fmt.Errorf("scan claimed monitors: %w", err)
 	}
 	var errs []error
 	now := time.Now()
@@ -246,7 +303,7 @@ func (s *Scheduler) dispatchDueMonitors(ctx context.Context, privateRegions map[
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	return len(monitors), errors.Join(errs...)
 }
 
 func scanClaimedMonitor(row pgx.CollectableRow) (claimedMonitor, error) {
@@ -323,7 +380,9 @@ type staleHeartbeat struct {
 	leaseFence int64
 }
 
-func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) error {
+func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) (int, error) {
+	// heartbeat_grace_seconds = 0 defaults to half the interval of grace, which
+	// keeps the legacy 1.5x interval miss threshold without migrating values.
 	rows, err := s.pool.Query(ctx, `
 		WITH stale AS (
 			SELECT m.id
@@ -331,7 +390,10 @@ func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) error {
 			WHERE m.type = 'heartbeat'
 			  AND m.paused = false
 			  AND COALESCE(m.last_checked_at, m.created_at) + make_interval(
-			      secs => GREATEST(m.interval_seconds, 5)::float8 * 1.5
+			      secs => GREATEST(m.interval_seconds, 5)::float8 + CASE
+			          WHEN m.heartbeat_grace_seconds > 0 THEN m.heartbeat_grace_seconds::float8
+			          ELSE GREATEST(m.interval_seconds, 5)::float8 * 0.5
+			      END
 			  ) < now()
 			ORDER BY m.id
 			LIMIT $1
@@ -349,7 +411,7 @@ func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) error {
 		RETURNING m.id, m.name, m.target, m.regions, m.lease_fence`,
 		s.cfg.BatchSize, s.cfg.NodeID, s.cfg.LeaseTTL.Seconds())
 	if err != nil {
-		return fmt.Errorf("claim stale heartbeats: %w", err)
+		return 0, fmt.Errorf("claim stale heartbeats: %w", err)
 	}
 	beats, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (staleHeartbeat, error) {
 		var h staleHeartbeat
@@ -357,7 +419,7 @@ func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) error {
 		return h, err
 	})
 	if err != nil {
-		return fmt.Errorf("scan stale heartbeats: %w", err)
+		return 0, fmt.Errorf("scan stale heartbeats: %w", err)
 	}
 	var errs []error
 	now := time.Now().UTC()
@@ -370,7 +432,7 @@ func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) error {
 			MonitorID:    h.id,
 			Region:       region,
 			Ok:           false,
-			ErrorMessage: "heartbeat missed: expected ping within 1.5x interval",
+			ErrorMessage: "heartbeat missed: expected ping within interval plus grace period",
 			Meta:         json.RawMessage(`{"heartbeat":true,"reason":"missed"}`),
 			FenceToken:   h.leaseFence,
 			TraceParent:  telemetry.InjectTraceParent(ctx),
@@ -381,5 +443,5 @@ func (s *Scheduler) checkStaleHeartbeats(ctx context.Context) error {
 		}
 		telemetry.ChecksTotal.WithLabelValues(region, string(model.MonitorHeartbeat), "false").Inc()
 	}
-	return errors.Join(errs...)
+	return len(beats), errors.Join(errs...)
 }

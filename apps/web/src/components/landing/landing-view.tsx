@@ -43,51 +43,51 @@ function GitHubIcon({ className }: { className?: string }) {
 const CAPABILITIES = [
   {
     index: "01",
-    title: "HTTP, TCP, DNS, TLS, and Heartbeat",
+    title: "Seven check types",
     detail:
-      "Check status codes, JSON paths, body text, redirect behavior, certificate expiry, and cron pings.",
+      "HTTP with JSON assertions, TCP, DNS, TLS expiry, ICMP ping, RDAP domain expiry, and heartbeats with configurable grace periods.",
   },
   {
     index: "02",
-    title: "Public status pages with custom domains",
+    title: "Alert routing and Telegram actions",
     detail:
-      "90-day uptime bars, incident timelines, maintenance notices, RSS feeds, SVG badges, and Caddy TLS.",
+      "Telegram inline buttons (Acknowledge, Mute 1h, Investigating, Identified, Monitoring), PagerDuty, Opsgenie, Discord, Slack, HMAC-signed webhooks, and SMTP email.",
   },
   {
     index: "03",
-    title: "Password-protected pages",
+    title: "Public status pages with custom domains",
     detail:
-      "Gate private status pages behind signed HttpOnly cookies with rate-limited unlock attempts.",
+      "90-day uptime bars, incident timelines, maintenance notices, RSS feeds, SVG badges, and Caddy on-demand TLS.",
   },
   {
     index: "04",
-    title: "Verified email and webhook subscribers",
+    title: "Password protection and verified subscribers",
     detail:
-      "Confirmation required before delivery, unsubscribe links on every message, and SSRF protection by default.",
+      "Signed HttpOnly cookies with rate-limited unlock attempts, confirmed email or webhook subscribers, and SSRF protection by default.",
   },
   {
     index: "05",
-    title: "Private VPC probe agent",
+    title: "Team roles and TOTP 2FA",
     detail:
-      "Run --probe-agent behind NAT with a scoped token. No open inbound ports or database credentials needed.",
+      "Multi-user workspaces with Admin, Member, and Viewer permissions, plus built-in authenticator-based two-factor login.",
   },
   {
     index: "06",
-    title: "Deduplicated alerts across channels",
+    title: "Recurring maintenance and bulk import",
     detail:
-      "Telegram buttons, Discord, Slack, HMAC-signed webhooks, and SMTP email guarded by idempotency keys.",
+      "Schedule one-shot, daily, or weekly maintenance windows, and import monitors in bulk via JSON or YAML at POST /api/v1/monitors/import.",
   },
   {
     index: "07",
-    title: "Two-way upzo.yaml sync",
+    title: "Two-way upzo.yaml sync and VPC probes",
     detail:
-      "Manage monitors and status pages in the web UI or keep them versioned in git and sync via the API.",
+      "Keep monitors and status pages versioned in git, and run --probe-agent behind NAT with a scoped token and no open inbound ports.",
   },
   {
     index: "08",
     title: "Built-in observability",
     detail:
-      "Prometheus metrics on every role, optional OpenTelemetry traces, and a prebuilt Grafana fleet dashboard.",
+      "Prometheus metrics on every role, optional OpenTelemetry traces, and a prebuilt Grafana dashboard for scale mode.",
   },
 ] as const;
 
@@ -133,9 +133,9 @@ export function LandingView({
       : "Get started";
 
   return (
-    <div className="min-h-dvh bg-canvas text-ink">
+    <div className="min-h-dvh bg-shell text-ink">
       {/* Sticky top navigation with 1px scroll progress rule */}
-      <header className="sticky top-0 z-40 border-b border-border bg-canvas/85 backdrop-blur-md">
+      <header className="sticky top-0 z-40 border-b border-border/80 bg-shell/85 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-[1160px] items-center justify-between gap-4 px-5 sm:px-6">
           <Link
             href={isAuthenticated ? "/" : "/welcome"}
@@ -218,11 +218,12 @@ export function LandingView({
               </h1>
 
               <p
-                className="animate-hero-in mx-auto mt-6 max-w-[560px] text-[16px] sm:text-[18px] leading-[1.6] text-secondary text-balance"
+                className="animate-hero-in mx-auto mt-6 max-w-[590px] text-[16px] sm:text-[18px] leading-[1.6] text-secondary text-balance"
                 style={{ animationDelay: "200ms" }}
               >
-                Uptime monitoring with multi-region quorum checks, clean public
-                status pages, and Telegram alerts you can handle in one tap.
+                Self-hosted uptime monitoring across 7 check types with
+                multi-region quorum, team roles, 2FA, public status pages, and
+                Telegram alerts you can act on in one tap.
               </p>
 
               <div
@@ -283,7 +284,7 @@ export function LandingView({
         {/* Three interactive craft spotlights */}
         <section
           id="features"
-          className="border-t border-border bg-surface/40 scroll-mt-14"
+          className="border-t border-border bg-canvas scroll-mt-14"
         >
           <div className="mx-auto max-w-[1160px] px-5 sm:px-6 py-20 sm:py-28">
             <Reveal className="max-w-[540px]">
@@ -329,7 +330,7 @@ export function LandingView({
                       time so bottlenecks stand out.
                     </p>
                   </div>
-                  <div className="flex flex-1 flex-col justify-between gap-4 rounded-xl border border-border bg-canvas/70 p-4">
+                  <div className="flex flex-1 flex-col justify-between gap-4 rounded-xl border border-border bg-shell/70 p-4">
                     <div className="space-y-3">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="font-mono text-muted">eu-central-1</span>
@@ -363,8 +364,9 @@ export function LandingView({
                       Handle alerts in Telegram
                     </h3>
                     <p className="mt-1.5 text-[13.5px] leading-[1.55] text-secondary">
-                      Acknowledge or mute directly from inline buttons. Polling
-                      works even on localhost.
+                      Acknowledge, mute, or post Investigating, Identified, and
+                      Monitoring updates from inline buttons. Polling works on
+                      localhost.
                     </p>
                   </div>
                   <TelegramAlertPreview />
@@ -377,7 +379,7 @@ export function LandingView({
         {/* Dedicated Dark Showcase Band so dark captures sit natively */}
         <section
           id="captures"
-          className="bg-[#0C0C0B] text-[#F5F5F2] border-y border-white/10 scroll-mt-14"
+          className="bg-[#0C0C0B] text-[#F5F5F2] border-y border-border dark:border-white/10 scroll-mt-14"
         >
           <div className="mx-auto max-w-[1160px] px-5 sm:px-6 py-20 sm:py-28">
             <Reveal className="max-w-[540px] mb-10">
@@ -448,7 +450,7 @@ export function LandingView({
                   {PIPELINE_NODES.map((node) => (
                     <div
                       key={node.label}
-                      className="rounded-xl border border-border bg-canvas px-3 py-3.5 text-center shadow-[var(--shadow-xs)] transition-colors hover:border-border-strong"
+                      className="rounded-xl border border-border bg-shell/80 px-3 py-3.5 text-center shadow-[var(--shadow-xs)] transition-colors hover:border-border-strong"
                     >
                       <div className="text-[12.5px] font-semibold text-ink">
                         {node.label}
@@ -518,7 +520,7 @@ export function LandingView({
         </section>
 
         {/* Honest measured benchmark strip (open typography, zero card clutter) */}
-        <section className="border-y border-border bg-surface/50">
+        <section className="border-y border-border bg-canvas">
           <div className="mx-auto max-w-[1160px] px-5 sm:px-6 py-16 sm:py-20">
             <Reveal>
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-y-10 divide-x-0 lg:divide-x divide-border">
@@ -589,7 +591,7 @@ export function LandingView({
         {/* Quickstart band */}
         <section
           id="quickstart"
-          className="border-t border-border bg-surface/50 scroll-mt-14"
+          className="border-t border-border bg-canvas scroll-mt-14"
         >
           <div className="mx-auto max-w-[1160px] px-5 sm:px-6 py-20 sm:py-28">
             <Reveal className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
@@ -639,7 +641,7 @@ export function LandingView({
       </main>
 
       {/* Minimal footer */}
-      <footer className="border-t border-border bg-canvas">
+      <footer className="border-t border-border bg-shell">
         <div className="mx-auto flex flex-col sm:flex-row max-w-[1160px] items-start sm:items-center justify-between gap-4 px-5 sm:px-6 py-8">
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-ink">

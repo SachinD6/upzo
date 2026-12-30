@@ -76,19 +76,34 @@ func (w *Worker) Run(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	type hostGate struct {
+		sem  chan struct{}
+		refs int
+	}
+
 	global := make(chan struct{}, w.Concurrency)
 	var hostMu sync.Mutex
-	hosts := make(map[string]chan struct{})
+	hosts := make(map[string]*hostGate)
 
-	getHostGate := func(host string) chan struct{} {
+	checkoutHostGate := func(host string) *hostGate {
 		hostMu.Lock()
 		defer hostMu.Unlock()
-		gate, ok := hosts[host]
+		g, ok := hosts[host]
 		if !ok {
-			gate = make(chan struct{}, w.HostConcurrency)
-			hosts[host] = gate
+			g = &hostGate{sem: make(chan struct{}, w.HostConcurrency)}
+			hosts[host] = g
 		}
-		return gate
+		g.refs++
+		return g
+	}
+
+	releaseHostGate := func(host string, g *hostGate) {
+		hostMu.Lock()
+		g.refs--
+		if g.refs <= 0 && hosts[host] == g {
+			delete(hosts, host)
+		}
+		hostMu.Unlock()
 	}
 
 	handler := func(hctx context.Context, task model.CheckTask) error {
@@ -96,18 +111,23 @@ func (w *Worker) Run(ctx context.Context) error {
 			task.Region = w.Region
 		}
 		host := taskHost(task)
-		hostGate := getHostGate(host)
+		gate := checkoutHostGate(host)
+		defer releaseHostGate(host, gate)
 
-		if err := acquire(hctx, hostGate); err != nil {
+		if err := acquire(hctx, gate.sem); err != nil {
 			return err
 		}
-		defer release(hostGate)
+		defer release(gate.sem)
 		if err := acquire(hctx, global); err != nil {
 			return err
 		}
 		defer release(global)
 
-		baseCtx := telemetry.ExtractTraceParent(hctx, task.TraceParent)
+		// Let accepted checks finish within their own task timeout even if the
+		// subscription context is canceled, so graceful shutdown does not drop
+		// in-flight results. New work still stops at acquire above.
+		execCtx := context.WithoutCancel(hctx)
+		baseCtx := telemetry.ExtractTraceParent(execCtx, task.TraceParent)
 		spanCtx, span := telemetry.Tracer().Start(baseCtx, "worker.check",
 			trace.WithAttributes(
 				attribute.String("monitor.id", task.MonitorID.String()),
@@ -134,7 +154,9 @@ func (w *Worker) Run(ctx context.Context) error {
 		telemetry.ChecksTotal.WithLabelValues(res.Region, string(task.Type), strconv.FormatBool(res.Ok)).Inc()
 		telemetry.CheckDurationSeconds.WithLabelValues(res.Region, string(task.Type)).Observe(elapsed.Seconds())
 
-		if err := w.Queue.PublishResult(hctx, res); err != nil {
+		pubCtx, cancel := context.WithTimeout(execCtx, 5*time.Second)
+		defer cancel()
+		if err := w.Queue.PublishResult(pubCtx, res); err != nil {
 			log.Warn("publish check result failed", "monitor_id", task.MonitorID, "region", task.Region, "err", err)
 			return err
 		}

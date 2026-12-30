@@ -18,6 +18,7 @@ import type {
   PublicStatusPayload,
   StatusPage,
   StatusPagePayload,
+  LoginResponse,
   User,
 } from "./types";
 
@@ -117,15 +118,50 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   login: (payload: { email: string; password: string }) =>
-    request<{ user: User }>("/api/v1/auth/login", {
+    request<LoginResponse>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  verify2FA: (payload: { pending_token: string; code: string }) =>
+    request<{ user: User }>("/api/v1/auth/2fa/verify", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  setup2FA: () =>
+    request<{ secret: string; otpauth_url: string }>("/api/v1/auth/2fa/setup", {
+      method: "POST",
+    }),
+  enable2FA: (code: string) =>
+    request<{ ok: boolean; totp_enabled: boolean }>("/api/v1/auth/2fa/enable", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  disable2FA: (code: string) =>
+    request<{ ok: boolean; totp_enabled: boolean }>("/api/v1/auth/2fa/disable", {
+      method: "POST",
+      body: JSON.stringify({ code }),
     }),
   logout: () =>
     request<void>("/api/v1/auth/logout", {
       method: "POST",
     }),
   me: () => request<{ user: User }>("/api/v1/auth/me"),
+
+  listUsers: () => request<{ users: User[] }>("/api/v1/users"),
+  createUser: (payload: {
+    email: string;
+    name: string;
+    password: string;
+    role: string;
+  }) =>
+    request<{ user: User }>("/api/v1/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (id: string) =>
+    request<void>(`/api/v1/users/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   // Overview
   overview: () => request<OverviewResponse>("/api/v1/overview"),
@@ -166,6 +202,18 @@ export const api = {
     request<CheckResult>(`/api/v1/monitors/${encodeURIComponent(id)}/check`, {
       method: "POST",
     }),
+  importMonitors: (payload: {
+    monitors?: MonitorPayload[] | unknown;
+    format?: "yaml";
+    yaml?: string;
+  }) =>
+    request<{ created: Monitor[]; errors: Array<{ index: number; slug?: string; error: string }> }>(
+      "/api/v1/monitors/import",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
 
   // Incidents
   listIncidents: (status?: string) => {
@@ -209,6 +257,7 @@ export const api = {
     monitor_ids: string[];
     starts_at: string;
     ends_at: string;
+    recurrence?: "" | "daily" | "weekly";
   }) =>
     request<MaintenanceWindow>("/api/v1/maintenance", {
       method: "POST",

@@ -88,6 +88,62 @@ func TestTokenGenerationAndHashing(t *testing.T) {
 	}
 }
 
+func TestTOTPCodeAndVerifyKnownSecret(t *testing.T) {
+	// Base32 of the ASCII bytes "12345678901234567890"; at t=59s the 30s counter is 1.
+	const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	at := time.Date(1970, 1, 1, 0, 0, 59, 0, time.UTC)
+
+	code, err := TOTPCode(secret, at)
+	if err != nil {
+		t.Fatalf("TOTPCode: %v", err)
+	}
+	if code != "287082" {
+		t.Fatalf("expected code 287082 for known secret at t=59, got %q", code)
+	}
+	if !VerifyTOTP(secret, code, at) {
+		t.Fatalf("expected code to verify at its own timestamp")
+	}
+	// One period of drift either way still verifies.
+	if !VerifyTOTP(secret, code, at.Add(-30*time.Second)) {
+		t.Fatalf("expected code to verify one period early")
+	}
+	if !VerifyTOTP(secret, code, at.Add(30*time.Second)) {
+		t.Fatalf("expected code to verify one period late")
+	}
+	if VerifyTOTP(secret, "000000", at) {
+		t.Fatalf("expected wrong code to be rejected")
+	}
+	if VerifyTOTP(secret, code, at.Add(90*time.Second)) {
+		t.Fatalf("expected code to be rejected three periods later")
+	}
+	if VerifyTOTP("not-base32!", code, at) {
+		t.Fatalf("expected undecodable secret to be rejected")
+	}
+}
+
+func TestTOTPSecretAndURL(t *testing.T) {
+	secret, err := GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	if len(secret) != 32 {
+		t.Fatalf("expected 32-char secret, got %q", secret)
+	}
+	link := OTPAuthURL("ops@example.com", secret)
+	if !strings.HasPrefix(link, "otpauth://totp/Upzo:ops@example.com?") || !strings.Contains(link, "secret="+secret) {
+		t.Fatalf("unexpected otpauth URL: %s", link)
+	}
+	now := time.Now()
+	code, err := TOTPCode(secret, now)
+	if err != nil || !VerifyTOTP(secret, code, now) {
+		t.Fatalf("generated secret did not round-trip: code=%q err=%v", code, err)
+	}
+	tok, hash, err := GeneratePendingLoginToken()
+	if err != nil || !strings.HasPrefix(tok, "upz_2fa_") || !bytes.Equal(hash, HashToken(tok)) {
+		t.Fatalf("unexpected pending token: %q err=%v", tok, err)
+	}
+}
+
 func TestCookieAndBearerHelpers(t *testing.T) {
 	rec := httptest.NewRecorder()
 	exp := time.Now().Add(time.Hour)

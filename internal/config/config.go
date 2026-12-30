@@ -12,32 +12,35 @@ import (
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
-	DatabaseURL          string
-	HTTPAddr             string
-	Role                 string
-	Region               string
-	NodeID               string
-	QueueDriver          string
-	NATSURL              string
-	ProbeConcurrency     int
-	SchedulerInterval    time.Duration
-	SchedulerBatchSize   int
-	SchedulerLeaseTTL    time.Duration
-	WriterBatchSize      int
-	WriterFlushInterval  time.Duration
-	OTELExporterEndpoint string
-	CORSOrigins          []string
-	CookieSecure         bool
-	SeedDemo             bool
-	ConfigFile           string
-	PublicStatusCacheTTL time.Duration
-	TelegramPollEnabled  bool
-	SMTPHost             string
-	SMTPPort             int
-	SMTPUser             string
-	SMTPPass             string
-	SMTPFrom             string
-	AppBaseURL           string
+	DatabaseURL           string
+	HTTPAddr              string
+	Role                  string
+	Region                string
+	NodeID                string
+	QueueDriver           string
+	NATSURL               string
+	ProbeConcurrency      int
+	SchedulerInterval     time.Duration
+	SchedulerBatchSize    int
+	SchedulerLeaseTTL     time.Duration
+	WriterBatchSize       int
+	WriterFlushInterval   time.Duration
+	WriterEvalConcurrency int
+	DBMaxConns            int
+	DBMinConns            int
+	OTELExporterEndpoint  string
+	CORSOrigins           []string
+	CookieSecure          bool
+	SeedDemo              bool
+	ConfigFile            string
+	PublicStatusCacheTTL  time.Duration
+	TelegramPollEnabled   bool
+	SMTPHost              string
+	SMTPPort              int
+	SMTPUser              string
+	SMTPPass              string
+	SMTPFrom              string
+	AppBaseURL            string
 }
 
 // ValidRoles lists all supported runtime role modes.
@@ -60,31 +63,34 @@ var ValidQueueDrivers = map[string]bool{
 // Load reads configuration from environment variables with Docker-friendly defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		DatabaseURL:          envString("DATABASE_URL", "postgres://upzo:upzo@localhost:5432/upzo?sslmode=disable"),
-		HTTPAddr:             envString("HTTP_ADDR", ":8080"),
-		Role:                 strings.ToLower(envString("ROLE", "all")),
-		Region:               envString("REGION", "default"),
-		NodeID:               envString("NODE_ID", defaultNodeID()),
-		QueueDriver:          strings.ToLower(envString("QUEUE_DRIVER", "postgres")),
-		NATSURL:              envString("NATS_URL", ""),
-		ProbeConcurrency:     envInt("PROBE_CONCURRENCY", 64),
-		SchedulerInterval:    envDuration("SCHEDULER_INTERVAL", time.Second),
-		SchedulerBatchSize:   envInt("SCHEDULER_BATCH_SIZE", 200),
-		SchedulerLeaseTTL:    envDuration("SCHEDULER_LEASE_TTL", 15*time.Second),
-		WriterBatchSize:      envInt("WRITER_BATCH_SIZE", 500),
-		WriterFlushInterval:  envDuration("WRITER_FLUSH_INTERVAL", time.Second),
-		OTELExporterEndpoint: envString("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
-		CORSOrigins:          envCSV("CORS_ORIGINS", []string{"http://localhost:3000"}),
-		CookieSecure:         envBool("COOKIE_SECURE", false),
-		SeedDemo:             envBool("SEED_DEMO", false),
-		ConfigFile:           envString("CONFIG_FILE", ""),
-		PublicStatusCacheTTL: envDuration("PUBLIC_STATUS_CACHE_TTL", 15*time.Second),
-		TelegramPollEnabled:  envBool("TELEGRAM_POLL_ENABLED", true),
-		SMTPHost:             envString("SMTP_HOST", ""),
-		SMTPPort:             envInt("SMTP_PORT", 587),
-		SMTPUser:             envString("SMTP_USER", ""),
-		SMTPPass:             envString("SMTP_PASS", ""),
-		SMTPFrom:             envString("SMTP_FROM", ""),
+		DatabaseURL:           envString("DATABASE_URL", "postgres://upzo:upzo@localhost:5432/upzo?sslmode=disable"),
+		HTTPAddr:              envString("HTTP_ADDR", ":8080"),
+		Role:                  strings.ToLower(envString("ROLE", "all")),
+		Region:                envString("REGION", "default"),
+		NodeID:                envString("NODE_ID", defaultNodeID()),
+		QueueDriver:           strings.ToLower(envString("QUEUE_DRIVER", "postgres")),
+		NATSURL:               envString("NATS_URL", ""),
+		ProbeConcurrency:      envInt("PROBE_CONCURRENCY", 64),
+		SchedulerInterval:     envDuration("SCHEDULER_INTERVAL", time.Second),
+		SchedulerBatchSize:    envInt("SCHEDULER_BATCH_SIZE", 200),
+		SchedulerLeaseTTL:     envDuration("SCHEDULER_LEASE_TTL", 15*time.Second),
+		WriterBatchSize:       envInt("WRITER_BATCH_SIZE", 500),
+		WriterFlushInterval:   envDuration("WRITER_FLUSH_INTERVAL", time.Second),
+		WriterEvalConcurrency: envInt("WRITER_EVAL_CONCURRENCY", 16),
+		DBMaxConns:            envInt("DB_MAX_CONNS", 40),
+		DBMinConns:            envInt("DB_MIN_CONNS", 4),
+		OTELExporterEndpoint:  envString("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		CORSOrigins:           envCSV("CORS_ORIGINS", []string{"http://localhost:3000"}),
+		CookieSecure:          envBool("COOKIE_SECURE", false),
+		SeedDemo:              envBool("SEED_DEMO", false),
+		ConfigFile:            envString("CONFIG_FILE", ""),
+		PublicStatusCacheTTL:  envDuration("PUBLIC_STATUS_CACHE_TTL", 15*time.Second),
+		TelegramPollEnabled:   envBool("TELEGRAM_POLL_ENABLED", true),
+		SMTPHost:              envString("SMTP_HOST", ""),
+		SMTPPort:              envInt("SMTP_PORT", 587),
+		SMTPUser:              envString("SMTP_USER", ""),
+		SMTPPass:              envString("SMTP_PASS", ""),
+		SMTPFrom:              envString("SMTP_FROM", ""),
 	}
 	cfg.AppBaseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("APP_BASE_URL")), "/")
 	if cfg.AppBaseURL == "" {
@@ -125,6 +131,18 @@ func (c Config) Validate() error {
 	}
 	if c.WriterFlushInterval < 50*time.Millisecond {
 		return fmt.Errorf("WRITER_FLUSH_INTERVAL must be >= 50ms")
+	}
+	if c.WriterEvalConcurrency < 1 {
+		return fmt.Errorf("WRITER_EVAL_CONCURRENCY must be >= 1")
+	}
+	if c.DBMaxConns < 1 {
+		return fmt.Errorf("DB_MAX_CONNS must be >= 1")
+	}
+	if c.DBMinConns < 0 {
+		return fmt.Errorf("DB_MIN_CONNS must be >= 0")
+	}
+	if c.DBMinConns > c.DBMaxConns {
+		return fmt.Errorf("DB_MIN_CONNS must be <= DB_MAX_CONNS")
 	}
 	if c.PublicStatusCacheTTL < 0 {
 		return fmt.Errorf("PUBLIC_STATUS_CACHE_TTL must be >= 0")

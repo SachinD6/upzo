@@ -18,8 +18,9 @@ import (
 
 const (
 	natsStreamName       = "UPZO"
-	natsFetchBatch       = 16
+	natsFetchBatch       = 64
 	natsResultFetchBatch = 1000
+	natsMaxAckPending    = 4096
 )
 
 // NATSQueue implements Queue on top of NATS JetStream with durable pull
@@ -181,8 +182,9 @@ func (q *NATSQueue) subscribeRaw(ctx context.Context, subject, suffix string, ha
 		Durable:       durable,
 		FilterSubject: subject,
 		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       30 * time.Second,
+		AckWait:       2 * time.Minute,
 		MaxDeliver:    5,
+		MaxAckPending: natsMaxAckPending,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 	}
 	cons, err := q.js.CreateOrUpdateConsumer(ctx, natsStreamName, cfg)
@@ -224,6 +226,10 @@ func (q *NATSQueue) subscribeRaw(ctx context.Context, subject, suffix string, ha
 				hctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 				defer cancel()
 				if herr := handler(hctx, m.Data()); herr != nil {
+					if ctx.Err() != nil || q.isClosed() {
+						_ = m.Nak()
+						return
+					}
 					slog.Warn("nats handler failed", "subject", m.Subject(), "err", herr)
 					_ = m.NakWithDelay(time.Second)
 					return

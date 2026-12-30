@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -115,7 +116,7 @@ func main() {
 		_ = shutdownTrace(sCtx)
 	}()
 
-	pool, err := connectPool(ctx, cfg.DatabaseURL)
+	pool, err := connectPool(ctx, cfg)
 	if err != nil {
 		logger.Error("database connection failed", "err", err)
 		os.Exit(1)
@@ -176,13 +177,26 @@ func main() {
 	}
 
 	var fatalErrCh = make(chan error, 8)
+	// roleWG tracks every background role goroutine so shutdown can wait
+	// for probe/writer/scheduler/alerter workers to flush in-flight work
+	// before the deferred queue and pool closes run.
+	var roleWG sync.WaitGroup
 	runRole := func(name string, fn func() error) {
+		roleWG.Add(1)
 		go func() {
+			defer roleWG.Done()
 			if err := fn(); err != nil && ctx.Err() == nil {
 				logger.Error("role exited with error", "role", name, "err", err)
 				fatalErrCh <- fmt.Errorf("%s: %w", name, err)
 				stop()
 			}
+		}()
+	}
+	runBackground := func(fn func()) {
+		roleWG.Add(1)
+		go func() {
+			defer roleWG.Done()
+			fn()
 		}()
 	}
 
@@ -203,7 +217,7 @@ func main() {
 			if strings.TrimSpace(os.Getenv("NODE_ID")) == "" {
 				probeName = "embedded-" + cfg.Region
 			}
-			go runProbeHeartbeat(ctx, st, probeName, cfg.Region)
+			runBackground(func() { runProbeHeartbeat(ctx, st, probeName, cfg.Region) })
 		}
 	}
 
@@ -229,8 +243,9 @@ func main() {
 			notifyEvent(evCtx, pool, eventType, payload)
 		}
 		w := writer.NewWriter(pool, q, writer.Config{
-			BatchSize:     cfg.WriterBatchSize,
-			FlushInterval: cfg.WriterFlushInterval,
+			BatchSize:       cfg.WriterBatchSize,
+			FlushInterval:   cfg.WriterFlushInterval,
+			EvalConcurrency: cfg.WriterEvalConcurrency,
 			OnResult: func(rCtx context.Context, r model.CheckResult) {
 				broadcastEvent(rCtx, "check_result", r)
 				tr, err := eval.ProcessResult(rCtx, r)
@@ -256,7 +271,7 @@ func main() {
 		if cfg.HasRole("alerter") {
 			runRole("alerter", func() error { return al.Run(ctx) })
 			if cfg.TelegramPollEnabled {
-				go runTelegramPollers(ctx, pool, st, logger)
+				runBackground(func() { runTelegramPollers(ctx, pool, st, cfg.AppBaseURL, logger) })
 			}
 		}
 	}
@@ -264,7 +279,7 @@ func main() {
 	var handler http.Handler
 	if cfg.HasRole("api") {
 		if cfg.Role != "all" {
-			go listenEvents(ctx, cfg.DatabaseURL, hub, logger)
+			runBackground(func() { listenEvents(ctx, cfg.DatabaseURL, hub, logger) })
 		}
 		srv := api.NewServer(api.Options{
 			Config:        cfg,
@@ -311,7 +326,9 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	roleWG.Add(1)
 	go func() {
+		defer roleWG.Done()
 		logger.Info("upzo listening", "addr", cfg.HTTPAddr, "role", cfg.Role, "queue", cfg.QueueDriver, "region", cfg.Region, "node_id", cfg.NodeID)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("http server error", "err", err)
@@ -322,9 +339,24 @@ func main() {
 
 	<-ctx.Done()
 	logger.Info("shutting down gracefully")
+	// Ordered shutdown: stop accepting HTTP first, then wait (up to 15s)
+	// for tracked role goroutines to drain in-flight batches. Only after
+	// that do the deferred closes run (hub, then queue, then pool).
 	sCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	_ = httpSrv.Shutdown(sCtx)
+	cancel()
+
+	rolesDone := make(chan struct{})
+	go func() {
+		roleWG.Wait()
+		close(rolesDone)
+	}()
+	select {
+	case <-rolesDone:
+		logger.Info("all background roles stopped")
+	case <-time.After(15 * time.Second):
+		logger.Error("timed out waiting for background roles to stop; closing queue and pool anyway")
+	}
 
 	select {
 	case err := <-fatalErrCh:
@@ -334,13 +366,22 @@ func main() {
 	}
 }
 
-func connectPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
-	poolCfg, err := pgxpool.ParseConfig(dsn)
+func connectPool(ctx context.Context, cfg config.Config) (*pgxpool.Pool, error) {
+	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
-	poolCfg.MaxConns = 32
-	poolCfg.MinConns = 2
+	poolCfg.MaxConns = int32(cfg.DBMaxConns)
+	if poolCfg.MaxConns <= 0 {
+		poolCfg.MaxConns = 40
+	}
+	poolCfg.MinConns = int32(cfg.DBMinConns)
+	if poolCfg.MinConns < 0 {
+		poolCfg.MinConns = 0
+	}
+	if poolCfg.MinConns > poolCfg.MaxConns {
+		poolCfg.MinConns = poolCfg.MaxConns
+	}
 	poolCfg.MaxConnLifetime = 30 * time.Minute
 
 	var lastErr error
@@ -452,7 +493,7 @@ func listenEvents(ctx context.Context, dsn string, hub *events.Hub, logger *slog
 	}
 }
 
-func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store, logger *slog.Logger) {
+func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store, appBaseURL string, logger *slog.Logger) {
 	type pollerEntry struct {
 		cancel context.CancelFunc
 	}
@@ -493,6 +534,7 @@ func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store
 			pCtx, pCancel := context.WithCancel(ctx)
 			active[tok] = pollerEntry{cancel: pCancel}
 			p := alerter.NewTelegramPoller(pool, tok)
+			p.AppBaseURL = appBaseURL
 			p.Logger = logger
 			go func(token string) {
 				defer func() { stopped <- token }()

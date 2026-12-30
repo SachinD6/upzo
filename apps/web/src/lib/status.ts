@@ -191,6 +191,8 @@ export const MONITOR_TYPE_LABELS: Record<MonitorType, string> = {
   dns: "DNS",
   tls: "TLS / SSL",
   heartbeat: "Heartbeat",
+  ping: "Ping",
+  domain: "Domain expiry",
 };
 
 export const CHANNEL_TYPE_META: Record<
@@ -216,6 +218,14 @@ export const CHANNEL_TYPE_META: Record<
   email: {
     label: "Email",
     description: "SMTP alerts dispatched to individuals or on-call distribution lists.",
+  },
+  pagerduty: {
+    label: "PagerDuty",
+    description: "Trigger and resolve incidents through a PagerDuty Events API routing key.",
+  },
+  opsgenie: {
+    label: "Opsgenie",
+    description: "Create and close alerts through an Opsgenie API key.",
   },
 };
 

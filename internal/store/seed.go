@@ -80,7 +80,7 @@ func SeedDemo(ctx context.Context, s *Store, regions []string) error {
 		Name:    "Ops Telegram (Demo)",
 		Type:    model.ChannelTelegram,
 		Config:  tgCfg,
-		Events:  []string{"down", "recovered", "degraded", "tls_expiring"},
+		Events:  []string{"down", "recovered", "degraded", "tls_expiring", "domain_expiring"},
 		Enabled: false,
 	}); err != nil {
 		return fmt.Errorf("seed telegram channel: %w", err)

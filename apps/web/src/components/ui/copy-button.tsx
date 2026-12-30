@@ -47,15 +47,16 @@ export function CopyButton({
       onClick={handleCopy}
       aria-label={label ?? "Copy to clipboard"}
       className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-all duration-150 cursor-pointer select-none",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
+        "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-all duration-150 cursor-pointer select-none active:scale-[0.985]",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus-visible:ring-offset-1 focus-visible:ring-offset-canvas",
         variant === "outline"
-          ? "border border-border bg-surface text-secondary hover:text-ink hover:bg-subtle"
+          ? "border border-border bg-surface text-secondary shadow-[var(--shadow-xs)] hover:text-ink hover:bg-subtle hover:border-border-strong"
           : "text-muted hover:text-ink hover:bg-subtle",
         size === "icon" && "h-7 w-7 p-0",
-        size === "xs" && "h-7 px-2 text-xs",
+        size === "xs" && "h-7 px-2.5 text-xs",
         size === "sm" && "h-8 px-2.5 text-xs",
-        copied && "text-[var(--status-up)] border-[var(--status-up-border)]",
+        copied &&
+          "text-[var(--status-up)] border-[var(--status-up-border)] bg-[var(--status-up-soft)]",
         className,
       )}
     >

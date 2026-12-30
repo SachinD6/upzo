@@ -20,6 +20,8 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { cn } from "@/lib/utils";
 import { SlidingTabs } from "./motion";
 import {
+  CHECK_TYPES,
+  INCIDENT_STATUS_ACTIONS,
   PREVIEW_SERVICES,
   QUICKSTART_SNIPPETS,
   REGION_WATERFALLS,
@@ -62,15 +64,15 @@ export function HeroProductShowcase() {
   );
 
   return (
-    <div className="rounded-[20px] border border-border bg-subtle/45 p-1.5 shadow-[var(--shadow-lg)]">
-      <div className="overflow-hidden rounded-[14px] border border-border bg-surface">
+    <div className="rounded-[22px] border border-border bg-shell p-2 sm:p-2.5 shadow-[var(--shadow-lg)]">
+      <div className="overflow-hidden rounded-[16px] border border-border bg-shell">
         {/* Top bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-canvas/70 px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 bg-shell px-4 py-2.5">
           <div className="flex items-center gap-3 min-w-0">
             <div className="hidden sm:flex items-center gap-1.5" aria-hidden="true">
-              <span className="h-2.5 w-2.5 rounded-full bg-border-strong/80" />
-              <span className="h-2.5 w-2.5 rounded-full bg-border-strong/80" />
-              <span className="h-2.5 w-2.5 rounded-full bg-border-strong/80" />
+              <span className="h-2.5 w-2.5 rounded-full bg-border-strong/90" />
+              <span className="h-2.5 w-2.5 rounded-full bg-border-strong/90" />
+              <span className="h-2.5 w-2.5 rounded-full bg-border-strong/90" />
             </div>
             <SlidingTabs
               items={SHOWCASE_TABS}
@@ -95,229 +97,262 @@ export function HeroProductShowcase() {
           </div>
         </div>
 
-        {/* Panel body */}
-        <div className="p-4 sm:p-6 bg-canvas/40 min-h-[388px]">
-          {tab === "overview" && (
-            <div key="overview" className="animate-panel-in space-y-4">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {/* Floating inset workspace inside preview */}
+        <div className="flex bg-shell p-2.5 sm:p-3 gap-3 min-h-[420px]">
+          {/* Miniature left rail mimicking real AppShell */}
+          <div className="hidden lg:flex w-[168px] shrink-0 flex-col justify-between py-2 px-1">
+            <div className="space-y-4">
+              <div className="px-2.5 text-[10px] font-medium uppercase tracking-[0.06em] text-muted">
+                Monitoring
+              </div>
+              <div className="space-y-1">
                 {[
-                  {
-                    label: "Operational",
-                    value: "3 / 4",
-                    sub: "1 degraded",
-                    tone: "text-[var(--status-degraded)]",
-                  },
-                  {
-                    label: "24h uptime",
-                    value: "99.954%",
-                    sub: "Rolling window",
-                    tone: "text-ink",
-                  },
-                  {
-                    label: "Avg latency",
-                    value: `${liveAvg} ms`,
-                    sub: "Across 3 regions",
-                    tone: "text-ink",
-                  },
-                  {
-                    label: "Probes online",
-                    value: "3",
-                    sub: "us, eu, ap",
-                    tone: "text-[var(--status-up)]",
-                  },
-                ].map((kpi) => (
+                  { label: "Overview", active: tab === "overview", count: undefined },
+                  { label: "Monitors", active: tab === "waterfall", count: "7" },
+                  { label: "Incidents", active: false, count: "1" },
+                  { label: "Maintenance", active: false, count: undefined },
+                  { label: "Status Pages", active: tab === "status", count: undefined },
+                ].map((nav) => (
                   <div
-                    key={kpi.label}
-                    className="rounded-xl border border-border bg-surface px-4 py-3.5 transition-colors hover:border-border-strong"
+                    key={nav.label}
+                    className={cn(
+                      "flex items-center justify-between rounded-[9px] px-2.5 py-1.5 text-[12px] font-medium transition-all",
+                      nav.active
+                        ? "bg-surface text-ink shadow-[var(--shadow-pill)]"
+                        : "text-secondary",
+                    )}
                   >
-                    <div className="text-[11px] text-muted">{kpi.label}</div>
-                    <div
-                      className={cn(
-                        "mt-1.5 font-mono text-[19px] font-semibold tracking-tight tabular-nums leading-none transition-colors",
-                        kpi.tone,
-                      )}
-                    >
-                      {kpi.value}
-                    </div>
-                    <div className="mt-1.5 text-[11px] text-secondary">
-                      {kpi.sub}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
-                {PREVIEW_SERVICES.map((svc, idx) => {
-                  const isFlashing = idx === activeRowIdx && tick > 0;
-                  const lat = getLiveLatency(svc.baseLatencyMs, idx);
-                  return (
-                    <div
-                      key={svc.id}
-                      className={cn(
-                        "flex items-center gap-3 sm:gap-4 px-4 py-3.5 transition-colors hover:bg-subtle/40",
-                        isFlashing && "animate-row-flash",
-                      )}
-                    >
-                      <StatusDot
-                        status={svc.status}
-                        pulse={svc.status === "degraded" || isFlashing}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[13px] font-medium text-ink truncate">
-                            {svc.name}
-                          </span>
-                          <span className="hidden sm:inline rounded border border-border bg-subtle px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                            {svc.type}
-                          </span>
-                        </div>
-                        <div className="font-mono text-[11px] text-muted truncate">
-                          {svc.target}
-                        </div>
-                      </div>
-                      <div className="hidden md:block w-36 shrink-0">
-                        <UptimeBars
-                          bars={svc.bars}
-                          days={30}
-                          heightClass="h-4"
-                          showLabels={false}
-                          compact
-                        />
-                      </div>
-                      <div className="text-right font-mono tabular-nums shrink-0 w-[68px]">
-                        <div className="text-xs font-medium text-ink">
-                          {lat} ms
-                        </div>
-                        <div className="text-[10px] text-muted">
-                          {isFlashing ? "just now" : `${6 + idx * 4}s ago`}
-                        </div>
-                      </div>
-                      <div className="hidden sm:block text-right font-mono text-xs font-medium tabular-nums w-16 text-ink">
-                        {svc.uptime90d}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center justify-between text-[11px] text-muted px-0.5">
-                <span>Sample telemetry updates every few seconds.</span>
-                <span>Hover any bar for daily uptime and latency.</span>
-              </div>
-            </div>
-          )}
-
-          {tab === "waterfall" && (
-            <div key="waterfall" className="animate-panel-in space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <StatusDot status="up" pulse />
-                    <h3 className="text-sm font-semibold text-ink">
-                      Core API timing across regions
-                    </h3>
-                  </div>
-                  <p className="mt-0.5 font-mono text-[11px] text-muted">
-                    GET https://api.acme.dev/healthz
-                  </p>
-                </div>
-                <span className="rounded-full border border-border bg-surface px-2.5 py-1 font-mono text-[11px] text-secondary">
-                  net/http/httptrace
-                </span>
-              </div>
-
-              <div className="rounded-xl border border-border bg-surface divide-y divide-border">
-                {REGION_WATERFALLS.map((r) => (
-                  <div key={r.region} className="p-4 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <StatusDot status={r.status} />
-                        <span className="font-mono text-xs font-medium text-ink">
-                          {r.region}
-                        </span>
-                        <span className="text-xs text-muted">{r.location}</span>
-                      </div>
+                    <span>{nav.label}</span>
+                    {nav.count && (
                       <span
                         className={cn(
-                          "font-mono text-xs font-medium tabular-nums",
-                          r.status === "degraded"
-                            ? "text-[var(--status-degraded)]"
-                            : "text-ink",
+                          "font-mono text-[10px] rounded-full px-1.5 py-0 tabular-nums",
+                          nav.label === "Incidents"
+                            ? "bg-[var(--status-down-soft)] text-[var(--status-down)]"
+                            : "bg-ink/[0.06] text-muted",
                         )}
                       >
-                        {r.timing.latency_ms} ms
+                        {nav.count}
                       </span>
-                    </div>
-                    <div className="animate-bar-grow">
-                      <TimingWaterfall timing={r.timing} maxTotalMs={340} />
-                    </div>
+                    )}
                   </div>
                 ))}
               </div>
-              <p className="text-[11px] text-muted px-0.5">
-                Hover a phase label or bar segment to inspect DNS, TCP, TLS, TTFB, and transfer times.
-              </p>
             </div>
-          )}
 
-          {tab === "status" && (
-            <div key="status" className="animate-panel-in space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-up-border)] bg-[var(--status-up-soft)] px-4 py-3.5">
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2
-                    className="h-4 w-4 text-[var(--status-up)] shrink-0"
-                    strokeWidth={1.8}
-                  />
-                  <div>
-                    <div className="text-sm font-semibold text-ink">
-                      All systems operational
+            <div className="rounded-lg border border-border bg-surface/80 px-2.5 py-2 text-[10.5px] text-secondary font-mono">
+              3 regions online
+            </div>
+          </div>
+
+          {/* Crisp white floating inner sheet */}
+          <div className="flex-1 min-w-0 rounded-[14px] border border-border bg-canvas p-4 sm:p-5 shadow-[var(--shadow-sheet)]">
+            {tab === "overview" && (
+              <div key="overview" className="animate-panel-in space-y-4">
+                {/* Single calm hero summary card with bar matrix */}
+                <div className="rounded-2xl border border-border bg-surface p-4 sm:p-5 shadow-[var(--shadow-xs)]">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-[11.5px] text-muted">Uptime overview</div>
+                      <div className="mt-1.5 font-mono text-[30px] sm:text-[34px] font-semibold tracking-[-0.04em] text-ink tabular-nums leading-none">
+                        99.954%
+                      </div>
+                      <div className="mt-1.5 text-[11.5px] text-secondary">
+                        3 of 4 services healthy, {liveAvg} ms avg latency
+                      </div>
                     </div>
-                    <div className="text-xs text-secondary">
-                      Served from stale-while-revalidate cache with ETag support
-                    </div>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--status-degraded-border)] bg-[var(--status-degraded-soft)] px-2.5 py-0.5 font-mono text-[11px] font-medium text-[var(--status-degraded)]">
+                      <StatusDot status="degraded" size="xs" />
+                      1 degraded
+                    </span>
+                  </div>
+
+                  <div className="mt-4 flex items-center gap-[4px]">
+                    {Array.from({ length: 24 }).map((_, i) => (
+                      <span
+                        key={i}
+                        className={cn(
+                          "h-2.5 flex-1 rounded-[3px] transition-colors duration-300",
+                          i === 18
+                            ? "bg-[var(--status-degraded)] opacity-90"
+                            : "bg-[var(--status-up)] opacity-85",
+                        )}
+                      />
+                    ))}
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 text-[11px] font-mono text-muted">
-                  <Clock className="h-3 w-3" strokeWidth={1.6} />
-                  Updated 8s ago
-                </span>
-              </div>
 
-              <div className="rounded-xl border border-border bg-surface divide-y divide-border">
-                {PREVIEW_SERVICES.slice(0, 3).map((svc) => (
-                  <div key={svc.id} className="p-4 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13px] font-medium text-ink">
-                          {svc.name}
-                        </span>
-                        <span className="font-mono text-[11px] text-muted tabular-nums">
-                          {svc.baseLatencyMs} ms
-                        </span>
+                {/* Clean 2x2 board cards matching Overview */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {PREVIEW_SERVICES.map((svc, idx) => {
+                    const isFlashing = idx === activeRowIdx && tick > 0;
+                    const lat = getLiveLatency(svc.baseLatencyMs, idx);
+                    return (
+                      <div
+                        key={svc.id}
+                        className={cn(
+                          "rounded-xl border border-border bg-surface p-3.5 transition-all hover:border-border-strong",
+                          isFlashing && "animate-row-flash border-[var(--status-up-border)]",
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[10px] uppercase tracking-wider text-muted">
+                            {svc.type}
+                          </span>
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full border px-2 py-0 text-[10px] font-medium",
+                              svc.status === "up"
+                                ? "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up)]"
+                                : "border-[var(--status-degraded-border)] bg-[var(--status-degraded-soft)] text-[var(--status-degraded)]",
+                            )}
+                          >
+                            <StatusDot status={svc.status} size="xs" pulse={isFlashing} />
+                            {svc.status === "up" ? "Healthy" : "Degraded"}
+                          </span>
+                        </div>
+                        <div className="mt-2 flex items-baseline justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[13.5px] font-semibold text-ink truncate">
+                              {svc.name}
+                            </div>
+                            <div className="font-mono text-[10.5px] text-muted truncate">
+                              {svc.target}
+                            </div>
+                          </div>
+                          <div className="text-right font-mono tabular-nums shrink-0">
+                            <div className="text-[14px] font-semibold text-ink">
+                              {lat} ms
+                            </div>
+                            <div className="text-[10px] text-muted">
+                              {svc.uptime90d}
+                            </div>
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs text-secondary tabular-nums">
-                          {svc.uptime90d}
-                        </span>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-shell/60 px-3.5 py-2 text-[10.5px] font-mono text-muted">
+                  <span>7 check types</span>
+                  <span>{CHECK_TYPES.join(" / ")}</span>
+                </div>
+              </div>
+            )}
+
+            {tab === "waterfall" && (
+              <div key="waterfall" className="animate-panel-in space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <StatusDot status="up" pulse />
+                      <h3 className="text-sm font-semibold text-ink">
+                        Core API timing across regions
+                      </h3>
+                    </div>
+                    <p className="mt-0.5 font-mono text-[11px] text-muted">
+                      GET https://api.acme.dev/healthz
+                    </p>
+                  </div>
+                  <span className="rounded-full border border-border bg-subtle px-2.5 py-1 font-mono text-[11px] text-secondary">
+                    net/http/httptrace
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-border bg-surface divide-y divide-border">
+                  {REGION_WATERFALLS.map((r) => (
+                    <div key={r.region} className="p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <StatusDot status={r.status} />
+                          <span className="font-mono text-xs font-medium text-ink">
+                            {r.region}
+                          </span>
+                          <span className="text-xs text-muted">{r.location}</span>
+                        </div>
                         <span
                           className={cn(
-                            "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                            svc.status === "up"
-                              ? "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up)]"
-                              : "border-[var(--status-degraded-border)] bg-[var(--status-degraded-soft)] text-[var(--status-degraded)]",
+                            "font-mono text-xs font-medium tabular-nums",
+                            r.status === "degraded"
+                              ? "text-[var(--status-degraded)]"
+                              : "text-ink",
                           )}
                         >
-                          <StatusDot status={svc.status} size="sm" />
-                          {svc.status === "up" ? "Operational" : "Degraded"}
+                          {r.timing.latency_ms} ms
                         </span>
                       </div>
+                      <div className="animate-bar-grow">
+                        <TimingWaterfall timing={r.timing} maxTotalMs={340} />
+                      </div>
                     </div>
-                    <UptimeBars bars={svc.bars} days={90} heightClass="h-7" />
-                  </div>
-                ))}
+                  ))}
+                </div>
+                <p className="text-[11px] text-muted px-0.5">
+                  Hover a phase label or bar segment to inspect DNS, TCP, TLS, TTFB, and transfer times.
+                </p>
               </div>
-            </div>
-          )}
+            )}
+
+            {tab === "status" && (
+              <div key="status" className="animate-panel-in space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-up-border)] bg-[var(--status-up-soft)] px-4 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <CheckCircle2
+                      className="h-4 w-4 text-[var(--status-up)] shrink-0"
+                      strokeWidth={1.8}
+                    />
+                    <div>
+                      <div className="text-[13.5px] font-semibold text-ink">
+                        All systems operational
+                      </div>
+                      <div className="text-[11.5px] text-secondary">
+                        Served from cache with ETag support
+                      </div>
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-2.5 py-1 text-[11px] font-mono text-muted">
+                    <Clock className="h-3 w-3" strokeWidth={1.6} />
+                    Updated 8s ago
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-border bg-surface divide-y divide-border">
+                  {PREVIEW_SERVICES.slice(0, 3).map((svc) => (
+                    <div key={svc.id} className="p-3.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[13px] font-medium text-ink">
+                            {svc.name}
+                          </span>
+                          <span className="font-mono text-[11px] text-muted tabular-nums">
+                            {svc.baseLatencyMs} ms
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs text-secondary tabular-nums">
+                            {svc.uptime90d}
+                          </span>
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
+                              svc.status === "up"
+                                ? "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up)]"
+                                : "border-[var(--status-degraded-border)] bg-[var(--status-degraded-soft)] text-[var(--status-degraded)]",
+                            )}
+                          >
+                            <StatusDot status={svc.status} size="xs" />
+                            {svc.status === "up" ? "Operational" : "Degraded"}
+                          </span>
+                        </div>
+                      </div>
+                      <UptimeBars bars={svc.bars} days={90} heightClass="h-6" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -341,7 +376,7 @@ export function QuorumSimulator() {
   const state = failing >= 2 ? "down" : failing > 0 ? "degraded" : "up";
 
   return (
-    <div className="flex flex-1 flex-col justify-between gap-4 rounded-xl border border-border bg-canvas/70 p-4">
+    <div className="flex flex-1 flex-col justify-between gap-4 rounded-xl border border-border bg-shell/70 p-4">
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2 text-[11px]">
           <span className="font-mono text-muted">quorum: 2 of 3</span>
@@ -410,12 +445,24 @@ export function QuorumSimulator() {
   );
 }
 
+type IncidentStatusActionId = (typeof INCIDENT_STATUS_ACTIONS)[number]["id"];
+
 export function TelegramAlertPreview() {
   const [acked, setAcked] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [statusUpdate, setStatusUpdate] = useState<IncidentStatusActionId | null>(null);
+
+  const activeUpdate = INCIDENT_STATUS_ACTIONS.find((a) => a.id === statusUpdate);
+  const hasAction = acked || muted || statusUpdate !== null;
+  const dotStatus =
+    statusUpdate === "monitoring"
+      ? "up"
+      : acked || statusUpdate !== null
+        ? "maintenance"
+        : "down";
 
   return (
-    <div className="flex flex-1 flex-col justify-between gap-3 rounded-xl border border-border bg-canvas/70 p-4">
+    <div className="flex flex-1 flex-col justify-between gap-3 rounded-xl border border-border bg-shell/70 p-4">
       <div className="space-y-2.5">
         <div className="flex items-center justify-between text-[11px] text-muted">
           <span className="inline-flex items-center gap-1.5 font-medium text-secondary">
@@ -427,7 +474,7 @@ export function TelegramAlertPreview() {
 
         <div className="rounded-lg border border-border bg-surface p-3 space-y-2 text-xs">
           <div className="flex items-center gap-1.5 font-semibold text-ink">
-            <StatusDot status={acked ? "maintenance" : "down"} size="sm" pulse={!acked} />
+            <StatusDot status={dotStatus} size="sm" pulse={!acked && !statusUpdate} />
             <span>DOWN: Core API</span>
           </div>
           <div className="font-mono text-[11px] text-secondary space-y-0.5 leading-relaxed">
@@ -437,62 +484,95 @@ export function TelegramAlertPreview() {
               TLS handshake timeout (5000ms)
             </div>
           </div>
-          {(acked || muted) && (
-            <div className="animate-panel-in flex items-center justify-between gap-2 rounded border border-border bg-subtle px-2 py-1 text-[11px] text-secondary">
-              <span>
-                {acked ? "Acknowledged" : ""}
-                {acked && muted ? ", " : ""}
-                {muted ? "muted 1h" : ""}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setAcked(false);
-                  setMuted(false);
-                }}
-                className="inline-flex items-center gap-1 text-muted hover:text-ink cursor-pointer"
-              >
-                <RotateCcw className="h-3 w-3" />
-                Reset
-              </button>
+          {hasAction && (
+            <div className="animate-panel-in space-y-1.5 rounded border border-border bg-subtle px-2 py-1.5 text-[11px] text-secondary">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-ink truncate">
+                  {acked ? "Acknowledged" : ""}
+                  {acked && muted ? ", " : ""}
+                  {muted ? "Muted 1h" : ""}
+                  {(acked || muted) && activeUpdate ? ", " : ""}
+                  {activeUpdate ? activeUpdate.label : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAcked(false);
+                    setMuted(false);
+                    setStatusUpdate(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-muted hover:text-ink shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Reset
+                </button>
+              </div>
+              {activeUpdate && (
+                <div className="text-[10.5px] leading-snug text-secondary">
+                  {activeUpdate.message}
+                </div>
+              )}
             </div>
           )}
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => setAcked(true)}
-          disabled={acked}
-          className={cn(
-            "inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all duration-150 active:scale-[0.97] cursor-pointer",
-            acked
-              ? "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up)] cursor-default"
-              : "border-border bg-surface text-ink hover:bg-subtle",
-          )}
-        >
-          {acked ? (
-            <Check className="h-3.5 w-3.5" strokeWidth={1.8} />
-          ) : (
-            <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.6} />
-          )}
-          {acked ? "Acknowledged" : "Acknowledge"}
-        </button>
-        <button
-          type="button"
-          onClick={() => setMuted(true)}
-          disabled={muted}
-          className={cn(
-            "inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all duration-150 active:scale-[0.97] cursor-pointer",
-            muted
-              ? "border-[var(--status-maintenance-border)] bg-[var(--status-maintenance-soft)] text-[var(--status-maintenance)] cursor-default"
-              : "border-border bg-surface text-ink hover:bg-subtle",
-          )}
-        >
-          <BellOff className="h-3.5 w-3.5" strokeWidth={1.6} />
-          {muted ? "Muted 1h" : "Mute 1h"}
-        </button>
+      <div className="space-y-1.5">
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => setAcked(true)}
+            disabled={acked}
+            className={cn(
+              "inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all duration-150 active:scale-[0.97] cursor-pointer",
+              acked
+                ? "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up)] cursor-default"
+                : "border-border bg-surface text-ink hover:bg-subtle",
+            )}
+          >
+            {acked ? (
+              <Check className="h-3.5 w-3.5" strokeWidth={1.8} />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.6} />
+            )}
+            {acked ? "Acknowledged" : "Acknowledge"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMuted(true)}
+            disabled={muted}
+            className={cn(
+              "inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all duration-150 active:scale-[0.97] cursor-pointer",
+              muted
+                ? "border-[var(--status-maintenance-border)] bg-[var(--status-maintenance-soft)] text-[var(--status-maintenance)] cursor-default"
+                : "border-border bg-surface text-ink hover:bg-subtle",
+            )}
+          >
+            <BellOff className="h-3.5 w-3.5" strokeWidth={1.6} />
+            {muted ? "Muted 1h" : "Mute 1h"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Post incident status update">
+          {INCIDENT_STATUS_ACTIONS.map((action) => {
+            const selected = statusUpdate === action.id;
+            return (
+              <button
+                key={action.id}
+                type="button"
+                onClick={() => setStatusUpdate(action.id)}
+                className={cn(
+                  "rounded-md border px-1.5 py-1 text-[10.5px] font-medium transition-all duration-150 active:scale-[0.97] cursor-pointer truncate",
+                  selected
+                    ? "border-[var(--status-maintenance-border)] bg-[var(--status-maintenance-soft)] text-[var(--status-maintenance)]"
+                    : "border-border bg-surface text-secondary hover:text-ink hover:bg-subtle",
+                )}
+              >
+                {action.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -562,7 +642,7 @@ export function QuickstartTabs() {
     QUICKSTART_SNIPPETS.find((s) => s.id === activeId) ?? QUICKSTART_SNIPPETS[0];
 
   return (
-    <div className="rounded-2xl border border-white/10 bg-[#111110] text-[#F5F5F2] overflow-hidden shadow-[var(--shadow-lg)]">
+    <div className="rounded-2xl border border-border dark:border-white/10 bg-[#111110] text-[#F5F5F2] overflow-hidden shadow-[var(--shadow-lg)]">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-white/[0.03] px-4 py-2.5">
         <SlidingTabs
           items={QUICKSTART_SNIPPETS.map((s) => ({ id: s.id, label: s.label }))}

@@ -13,16 +13,31 @@ Public endpoints require no auth. Protected endpoints accept either an `upzo_ses
 ## Auth
 - `GET /api/v1/auth/setup` → `{ "needs_setup": bool }`
 - `POST /api/v1/auth/setup` → `{ "email", "name", "password" }` (only valid when 0 users exist) → sets cookie, returns `{ "user" }`
-- `POST /api/v1/auth/login` → `{ "email", "password" }` → sets cookie, returns `{ "user" }`
+- `POST /api/v1/auth/login` → `{ "email", "password" }` → sets cookie, returns `{ "user" }`, unless the user has 2FA enabled: then no cookie is set and the response is `{ "needs_2fa": true, "pending_token": "..." }`
 - `POST /api/v1/auth/logout` → clears cookie
-- `GET /api/v1/auth/me` → `{ "user" }` or `401`
+- `GET /api/v1/auth/me` → `{ "user" }` or `401`; `user` includes `role` and `totp_enabled`
+- `POST /api/v1/auth/2fa/setup` (auth required) → generates a pending TOTP secret for the current user → `{ "secret", "otpauth_url" }`
+- `POST /api/v1/auth/2fa/enable` (auth required) → `{ "code" }` confirms the pending secret → `{ "ok": true, "totp_enabled": true }` or `401`
+- `POST /api/v1/auth/2fa/disable` (auth required) → `{ "code" }` turns 2FA off → `{ "ok": true, "totp_enabled": false }` or `401`
+- `POST /api/v1/auth/2fa/verify` → `{ "pending_token", "code" }` completes a 2FA login → sets cookie, returns `{ "user" }` or `401`; rate-limited like login
+
+### Roles
+One middleware runs after authentication on all dashboard endpoints. `admin` may do everything. `member` may do everything except manage users (any method on `/users`) and create/delete API keys or probe tokens (non-GET on `/api-keys` and `/probes`). `viewer` is read-only: GET/HEAD/OPTIONS only (and no `/users` access at all), except `POST /auth/logout` and the viewer's own `POST /auth/2fa/setup|enable|disable`. Violations return `403`. Unknown roles are treated as read-only.
+
+### Users (admin only)
+- `GET /api/v1/users` → `{ "users": User[] }`
+- `POST /api/v1/users` → `{ "email", "name", "password", "role": "admin|member|viewer" }` (`role` defaults to `member`) → `201 { "user" }` or `409` on duplicate email
+- `DELETE /api/v1/users/{id}` → `204`, or `409` when deleting the last remaining admin
 
 ## Dashboard Overview
 - `GET /api/v1/overview` → `OverviewStats` + `recent_incidents[]` + `slowest_monitors[]`
 
 ## Monitors
+Monitor types: `http`, `tcp`, `dns`, `tls`, `heartbeat`, `ping`, `domain`. Heartbeat monitors use `heartbeat_grace_seconds` (0 defaults to half the interval of extra grace).
+
 - `GET /api/v1/monitors?status=&tag=&q=` → `{ "monitors": Monitor[] }`
 - `POST /api/v1/monitors` → body: monitor create payload → `201 Monitor`
+- `POST /api/v1/monitors/import` → create monitors in bulk. JSON body: `{ "monitors": [MonitorPayload, ...] }`. Also accepts an `upzo.yaml` document when `Content-Type` is YAML or `format=yaml` (query or JSON field, with optional `yaml` string). Existing slugs are skipped. Response: `{ "created": Monitor[], "errors": [{ "index", "slug", "error" }] }`. Auth required (admin or member).
 - `GET /api/v1/monitors/{id}` → `{ "monitor": Monitor, "regions": RegionState[], "bars": DailyBar[], "rollups": RollupPoint[], "recent_results": CheckResult[], "incidents": Incident[] }`
 - `PUT /api/v1/monitors/{id}` → updates monitor → `Monitor`
 - `DELETE /api/v1/monitors/{id}` → `204`
@@ -39,12 +54,12 @@ Public endpoints require no auth. Protected endpoints accept either an `upzo_ses
 
 ## Maintenance Windows
 - `GET /api/v1/maintenance` → `{ "windows": MaintenanceWindow[] }`
-- `POST /api/v1/maintenance` → create window → `201 MaintenanceWindow`
+- `POST /api/v1/maintenance` → create window → `201 MaintenanceWindow`. Optional `recurrence`: `""` (one-shot), `"daily"` (repeat every 24h from `starts_at` for the same duration), or `"weekly"` (every 7d).
 - `DELETE /api/v1/maintenance/{id}` → `204`
 
 ## Notification Channels
 - `GET /api/v1/channels` → `{ "channels": NotificationChannel[] }`
-- `POST /api/v1/channels` → create channel → `201 NotificationChannel`
+- `POST /api/v1/channels` → create channel → `201 NotificationChannel`. Types: `telegram`, `discord`, `slack`, `webhook`, `email`, `pagerduty` (`config.routing_key`; trigger on down, resolve on recovered), `opsgenie` (`config.api_key`; create on down, close on recovered).
 - `PUT /api/v1/channels/{id}` → update channel → `NotificationChannel`
 - `DELETE /api/v1/channels/{id}` → `204`
 - `POST /api/v1/channels/{id}/test` → sends real test notification → `{ "ok": bool, "error"?: string }`

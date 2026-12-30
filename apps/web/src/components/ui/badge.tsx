@@ -1,6 +1,7 @@
+import * as React from "react";
 import { cn } from "@/lib/utils";
 
-type BadgeVariant =
+export type BadgeVariant =
   | "neutral"
   | "up"
   | "degraded"
@@ -20,23 +21,42 @@ const badgeVariants: Record<BadgeVariant, string> = {
     "bg-[var(--status-paused-soft)] text-[var(--status-paused)] border-[var(--status-paused-border)]",
 };
 
+const dotVariants: Record<BadgeVariant, string> = {
+  neutral: "bg-muted",
+  up: "bg-[var(--status-up)]",
+  degraded: "bg-[var(--status-degraded)]",
+  down: "bg-[var(--status-down)]",
+  maintenance: "bg-[var(--status-maintenance)]",
+  paused: "bg-[var(--status-paused)]",
+};
+
+export interface BadgeProps {
+  children: React.ReactNode;
+  variant?: BadgeVariant;
+  dot?: boolean;
+  className?: string;
+}
+
 export function Badge({
   children,
   variant = "neutral",
+  dot = false,
   className,
-}: {
-  children: React.ReactNode;
-  variant?: BadgeVariant;
-  className?: string;
-}) {
+}: BadgeProps) {
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 whitespace-nowrap",
+        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium leading-4 tracking-[0.005em] whitespace-nowrap transition-colors duration-150",
         badgeVariants[variant],
         className,
       )}
     >
+      {dot && (
+        <span
+          aria-hidden="true"
+          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotVariants[variant])}
+        />
+      )}
       {children}
     </span>
   );

@@ -1,5 +1,5 @@
-// Package probe executes HTTP, TCP, DNS, TLS and heartbeat checks against
-// monitor targets and produces normalized model.CheckResult values.
+// Package probe executes HTTP, TCP, DNS, TLS, ping, domain and heartbeat
+// checks against monitor targets and produces normalized model.CheckResult values.
 package probe
 
 import (
@@ -21,6 +21,7 @@ import (
 const (
 	defaultTimeout      = 10 * time.Second
 	maxHTTPBodyBytes    = 256 * 1024
+	maxDrainBytes       = 64 * 1024
 	metaSnippetMaxBytes = 512
 )
 
@@ -33,6 +34,14 @@ type Runner struct {
 // NewRunner constructs a probe runner.
 func NewRunner() *Runner {
 	return &Runner{}
+}
+
+// CloseIdleConnections closes any idle pooled HTTP keep-alive connections.
+func (r *Runner) CloseIdleConnections() {
+	if r == nil {
+		return
+	}
+	r.transports.closeIdle()
 }
 
 // Execute runs a single check task and returns its normalized result. It never
@@ -72,6 +81,10 @@ func (r *Runner) Execute(ctx context.Context, task model.CheckTask) (res model.C
 		r.runDNS(spanCtx, task, &res)
 	case model.MonitorTLS:
 		r.runTLS(spanCtx, task, &res)
+	case model.MonitorPing:
+		r.runPing(spanCtx, task, &res)
+	case model.MonitorDomain:
+		r.runDomain(spanCtx, task, &res)
 	default:
 		res.Ok = false
 		res.ErrorMessage = fmt.Sprintf("unsupported monitor type %q", task.Type)

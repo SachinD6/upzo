@@ -1,0 +1,19 @@
+{
+  "objectClassName": "domain",
+  "ldhName": "example.com",
+  "events": [
+    {
+      "eventAction": "registration",
+      "eventDate": "1995-08-14T04:00:00Z"
+    },
+    {
+      "eventAction": "expiration",
+      "eventDate": "2030-08-13T04:00:00Z"
+    },
+    {
+      "eventAction": "last changed",
+      "eventDate": "2025-08-14T07:01:34Z"
+    }
+  ],
+  "status": ["active"]
+}

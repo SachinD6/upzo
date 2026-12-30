@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Drawer } from "@/components/ui/drawer";
 import { Button } from "@/components/ui/button";
 import { Field, Input, Select, Textarea } from "@/components/ui/input";
+import { SegmentedControl } from "@/components/ui/tabs";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/components/ui/toast";
 import { api } from "@/lib/api";
@@ -13,6 +14,43 @@ import type {
   IncidentStatus,
   Monitor,
 } from "@/lib/types";
+
+const SEVERITY_OPTIONS: Array<{
+  id: IncidentSeverity;
+  label: string;
+  icon: React.ReactNode;
+}> = [
+  {
+    id: "minor",
+    label: "Minor",
+    icon: (
+      <span
+        aria-hidden="true"
+        className="h-2 w-2 rounded-full bg-[var(--status-degraded)]"
+      />
+    ),
+  },
+  {
+    id: "major",
+    label: "Major",
+    icon: (
+      <span
+        aria-hidden="true"
+        className="h-2 w-2 rounded-full bg-[var(--status-down)] opacity-85"
+      />
+    ),
+  },
+  {
+    id: "critical",
+    label: "Critical",
+    icon: (
+      <span
+        aria-hidden="true"
+        className="h-2 w-2 rounded-full bg-[var(--status-down)] ring-2 ring-[var(--status-down-soft)]"
+      />
+    ),
+  },
+];
 
 export function IncidentDrawer({
   open,
@@ -87,11 +125,12 @@ export function IncidentDrawer({
       widthClass="max-w-lg"
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" size="sm" onClick={onClose}>
             Cancel
           </Button>
           <Button
             variant="primary"
+            size="sm"
             loading={submitting}
             onClick={() => handleSubmit()}
           >
@@ -124,44 +163,46 @@ export function IncidentDrawer({
           </Select>
         </Field>
 
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Severity">
-            <Select
-              value={severity}
-              onChange={(e) => setSeverity(e.target.value as IncidentSeverity)}
-            >
-              <option value="minor">Minor</option>
-              <option value="major">Major</option>
-              <option value="critical">Critical</option>
-            </Select>
-          </Field>
-          <Field label="Initial status">
-            <Select
-              value={status}
-              onChange={(e) => setStatus(e.target.value as IncidentStatus)}
-            >
-              <option value="investigating">Investigating</option>
-              <option value="identified">Identified</option>
-              <option value="monitoring">Monitoring</option>
-            </Select>
-          </Field>
+        <div className="space-y-1.5">
+          <span className="block text-[12px] font-medium text-ink leading-4">
+            Severity
+          </span>
+          <SegmentedControl<IncidentSeverity>
+            ariaLabel="Incident severity"
+            fullWidth
+            size="md"
+            value={severity}
+            onChange={setSeverity}
+            options={SEVERITY_OPTIONS}
+          />
         </div>
+
+        <Field label="Initial status">
+          <Select
+            value={status}
+            onChange={(e) => setStatus(e.target.value as IncidentStatus)}
+          >
+            <option value="investigating">Investigating</option>
+            <option value="identified">Identified</option>
+            <option value="monitoring">Monitoring</option>
+          </Select>
+        </Field>
 
         <Field label="Summary">
           <Textarea
             rows={4}
-            placeholder="Describe customer impact and initial observations…"
+            placeholder="Describe customer impact and initial observations..."
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
           />
         </Field>
 
-        <label className="flex items-center justify-between rounded-lg border border-border bg-canvas/50 px-3.5 py-2.5 cursor-pointer">
-          <div>
-            <div className="text-xs font-medium text-ink">
+        <label className="flex items-center justify-between gap-4 rounded-xl border border-border bg-subtle/40 px-4 py-3 cursor-pointer transition-colors hover:border-border-strong">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-medium text-ink">
               Show on public status page
             </div>
-            <div className="text-[11px] text-muted">
+            <div className="mt-0.5 text-[11.5px] text-muted">
               Visible to customers and included in RSS feeds
             </div>
           </div>
@@ -175,7 +216,7 @@ export function IncidentDrawer({
         {error && (
           <div
             role="alert"
-            className="rounded-lg border border-[var(--status-down-border)] bg-[var(--status-down-soft)] px-3 py-2 text-xs text-[var(--status-down)]"
+            className="rounded-xl border border-[var(--status-down-border)] bg-[var(--status-down-soft)] px-3.5 py-2.5 text-xs text-[var(--status-down)]"
           >
             {error}
           </div>

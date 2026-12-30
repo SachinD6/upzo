@@ -5,28 +5,41 @@ import Link from "next/link";
 import {
   ArrowUpRight,
   Globe,
+  Layers,
+  Lock,
   Pencil,
   Plus,
+  RefreshCw,
   Trash2,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import { PageHeader } from "@/components/ui/page-header";
+import { Surface } from "@/components/ui/surface";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { TableRowsSkeleton } from "@/components/ui/skeleton";
+import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ErrorState } from "@/components/ui/error-state";
 import { StatusPageDrawer } from "@/components/status-pages/status-page-drawer";
 import { useToast } from "@/components/ui/toast";
+import { useAuth } from "@/components/providers";
+import { canMutate } from "@/lib/roles";
 import type { StatusPage } from "@/lib/types";
 
 export default function StatusPagesAdminPage() {
   const toast = useToast();
+  const { user } = useAuth();
+  const writable = canMutate(user?.role);
+
   const [pages, setPages] = useState<StatusPage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<StatusPage | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<StatusPage | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -47,112 +60,210 @@ export default function StatusPagesAdminPage() {
     load();
   }, [load]);
 
-  const handleDelete = async (p: StatusPage) => {
-    if (!window.confirm(`Delete status page "${p.title}"?`)) return;
-    setDeletingId(p.id);
+  const handleConfirmDelete = async () => {
+    if (!confirmTarget) return;
+    setDeleting(true);
     try {
-      await api.deleteStatusPage(p.id);
-      setPages((prev) => prev.filter((item) => item.id !== p.id));
-      toast.success("Status page deleted", p.title);
+      await api.deleteStatusPage(confirmTarget.id);
+      setPages((prev) => prev.filter((item) => item.id !== confirmTarget.id));
+      toast.success("Status page deleted", confirmTarget.title);
+      setConfirmTarget(null);
     } catch (err) {
       toast.error(
         "Delete failed",
         err instanceof Error ? err.message : undefined,
       );
     } finally {
-      setDeletingId(null);
+      setDeleting(false);
     }
   };
 
   return (
-    <div className="space-y-5 animate-fade-in">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-ink">
-            Status Pages
-          </h1>
-          <p className="mt-0.5 text-[13px] text-secondary">
-            Publish edge-cached, trustworthy status pages with 90-day uptime bars and subscriptions.
-          </p>
-        </div>
-        <Button
-          variant="primary"
-          size="sm"
-          onClick={() => {
-            setEditing(null);
-            setDrawerOpen(true);
-          }}
-        >
-          <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
-          New status page
-        </Button>
-      </div>
+    <div className="space-y-6 animate-fade-in">
+      <PageHeader
+        title="Status Pages"
+        badge={
+          !loading && pages.length > 0 ? (
+            <Badge variant="neutral">{pages.length}</Badge>
+          ) : undefined
+        }
+        description="Publish edge-cached status pages with 90-day uptime history, incident timelines, and subscriber alerts."
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={load}
+              disabled={loading}
+            >
+              <RefreshCw
+                className={cn("h-3.5 w-3.5", loading && "animate-spin")}
+                strokeWidth={1.6}
+              />
+              Refresh
+            </Button>
+            {writable && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setEditing(null);
+                  setDrawerOpen(true);
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
+                New status page
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {error && <ErrorState message={error} onRetry={load} />}
 
       {loading ? (
-        <TableRowsSkeleton rows={3} />
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {Array.from({ length: 2 }).map((_, idx) => (
+            <Surface key={idx} padding="lg" className="space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Skeleton className="h-3.5 w-3.5 rounded-full" />
+                  <Skeleton className="h-5 w-40" />
+                </div>
+                <Skeleton className="h-5 w-20 rounded-full" />
+              </div>
+              <Skeleton className="h-4 w-3/4" />
+              <div className="flex gap-2 pt-1">
+                <Skeleton className="h-6 w-28 rounded-lg" />
+                <Skeleton className="h-6 w-32 rounded-lg" />
+              </div>
+              <div className="flex items-center justify-between border-t border-border pt-4">
+                <Skeleton className="h-7 w-32 rounded-lg" />
+                <Skeleton className="h-7 w-24 rounded-lg" />
+              </div>
+            </Surface>
+          ))}
+        </div>
       ) : pages.length === 0 ? (
         <EmptyState
           icon={<Globe className="h-5 w-5" strokeWidth={1.5} />}
           title="No status pages yet"
-          description="Create a public status page to share real-time availability, incident timelines, and RSS updates with customers."
+          description="Create a status page to share real-time availability, active incident updates, and RSS feeds with your customers."
           action={
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setEditing(null);
-                setDrawerOpen(true);
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
-              Create status page
-            </Button>
+            writable ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setEditing(null);
+                  setDrawerOpen(true);
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
+                Create status page
+              </Button>
+            ) : undefined
           }
         />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {pages.map((p) => {
+            const groupCount = p.groups?.length ?? 0;
             const monitorCount = (p.groups ?? []).reduce(
               (sum, g) => sum + (g.items?.length ?? 0),
               0,
             );
+            const accent = p.accent_color || "#0D9488";
+
             return (
-              <div
+              <Surface
                 key={p.id}
-                className="flex flex-col justify-between rounded-xl border border-border bg-surface p-5 gap-4"
+                as="article"
+                interactive
+                padding="lg"
+                className="flex flex-col justify-between gap-5"
               >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
+                <div className="space-y-3.5">
+                  <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <span
-                        className="h-3 w-3 rounded-full shrink-0 border border-border"
-                        style={{ backgroundColor: p.accent_color || "#0D9488" }}
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 rounded-full ring-2 ring-border"
+                        style={{ backgroundColor: accent }}
                       />
-                      <h3 className="text-sm font-semibold text-ink truncate">
+                      <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-ink truncate">
                         {p.title}
-                      </h3>
+                      </h2>
                     </div>
-                    <Badge variant={p.is_public ? "up" : "paused"}>
-                      {p.is_public ? "Public" : "Private"}
-                    </Badge>
+
+                    {!p.is_public ? (
+                      <Badge variant="paused" dot>
+                        Private
+                      </Badge>
+                    ) : p.has_password ? (
+                      <Badge variant="degraded">
+                        <Lock className="h-2.5 w-2.5" strokeWidth={1.8} />
+                        Password protected
+                      </Badge>
+                    ) : (
+                      <Badge variant="up" dot>
+                        Public
+                      </Badge>
+                    )}
                   </div>
+
                   {p.description && (
-                    <p className="text-xs text-secondary line-clamp-2 leading-5">
+                    <p className="text-[13px] text-secondary line-clamp-2 leading-5">
                       {p.description}
                     </p>
                   )}
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted pt-1">
-                    <span>/status/{p.slug}</span>
-                    {p.custom_domain && <span>· {p.custom_domain}</span>}
-                    <span>
-                      · {p.groups?.length ?? 0} groups, {monitorCount} monitors
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center rounded-lg border border-border bg-subtle/70 px-2.5 py-1 font-mono text-[11.5px] text-ink">
+                      /status/{p.slug}
                     </span>
+                    {p.custom_domain && (
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--status-up-border)] bg-[var(--status-up-soft)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--status-up)]">
+                        <Globe className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                        {p.custom_domain}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-secondary">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Layers
+                        className="h-3.5 w-3.5 text-muted"
+                        strokeWidth={1.6}
+                      />
+                      <span className="font-mono font-medium text-ink tabular-nums">
+                        {groupCount}
+                      </span>{" "}
+                      {groupCount === 1 ? "group" : "groups"}
+                    </span>
+                    <span aria-hidden="true" className="text-border-strong">
+                      /
+                    </span>
+                    <span>
+                      <span className="font-mono font-medium text-ink tabular-nums">
+                        {monitorCount}
+                      </span>{" "}
+                      {monitorCount === 1 ? "monitor" : "monitors"}
+                    </span>
+                    {p.theme && (
+                      <>
+                        <span aria-hidden="true" className="text-border-strong">
+                          /
+                        </span>
+                        <span className="capitalize text-muted">
+                          {p.theme} theme
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 border-t border-border pt-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
                   <Link
                     href={`/status/${p.slug}`}
                     target="_blank"
@@ -160,35 +271,38 @@ export default function StatusPagesAdminPage() {
                   >
                     <Button variant="outline" size="xs">
                       Open public page
-                      <ArrowUpRight className="h-3 w-3" strokeWidth={1.6} />
+                      <ArrowUpRight className="h-3 w-3" strokeWidth={1.7} />
                     </Button>
                   </Link>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7"
-                      aria-label="Edit status page"
-                      onClick={() => {
-                        setEditing(p);
-                        setDrawerOpen(true);
-                      }}
-                    >
-                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 hover:text-[var(--status-down)]"
-                      loading={deletingId === p.id}
-                      aria-label="Delete status page"
-                      onClick={() => handleDelete(p)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    </Button>
-                  </div>
+
+                  {writable && (
+                    <div className="flex items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        aria-label={`Edit ${p.title}`}
+                        onClick={() => {
+                          setEditing(p);
+                          setDrawerOpen(true);
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        Edit
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        aria-label={`Delete ${p.title}`}
+                        className="text-secondary hover:text-[var(--status-down)] hover:bg-[var(--status-down-soft)]"
+                        onClick={() => setConfirmTarget(p)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        Delete
+                      </Button>
+                    </div>
+                  )}
                 </div>
-              </div>
+              </Surface>
             );
           })}
         </div>
@@ -199,6 +313,32 @@ export default function StatusPagesAdminPage() {
         onClose={() => setDrawerOpen(false)}
         page={editing}
         onSaved={() => load()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmTarget)}
+        onClose={() => setConfirmTarget(null)}
+        onConfirm={handleConfirmDelete}
+        title="Delete status page"
+        description={
+          confirmTarget ? (
+            <>
+              Permanently delete{" "}
+              <span className="font-semibold text-ink">
+                {confirmTarget.title}
+              </span>{" "}
+              (
+              <span className="font-mono text-xs text-ink">
+                /status/{confirmTarget.slug}
+              </span>
+              )? Public links, custom domain routing, and subscriber feeds will
+              stop serving immediately.
+            </>
+          ) : undefined
+        }
+        confirmLabel="Delete status page"
+        variant="danger"
+        loading={deleting}
       />
     </div>
   );

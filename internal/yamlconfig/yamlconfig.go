@@ -22,27 +22,28 @@ type Document struct {
 
 // MonitorSpec represents a single monitor in upzo.yaml.
 type MonitorSpec struct {
-	Slug              string            `yaml:"slug"`
-	Name              string            `yaml:"name"`
-	Type              model.MonitorType `yaml:"type"`
-	Target            string            `yaml:"target"`
-	Method            string            `yaml:"method,omitempty"`
-	Headers           map[string]string `yaml:"headers,omitempty"`
-	Body              string            `yaml:"body,omitempty"`
-	IntervalSeconds   int               `yaml:"interval_seconds,omitempty"`
-	TimeoutMs         int               `yaml:"timeout_ms,omitempty"`
-	Assertions        model.Assertions  `yaml:"assertions,omitempty"`
-	Regions           []string          `yaml:"regions,omitempty"`
-	QuorumThreshold   int               `yaml:"quorum_threshold,omitempty"`
-	FailureThreshold  int               `yaml:"failure_threshold,omitempty"`
-	RecoveryThreshold int               `yaml:"recovery_threshold,omitempty"`
-	FollowRedirects   *bool             `yaml:"follow_redirects,omitempty"`
-	VerifyTLS         *bool             `yaml:"verify_tls,omitempty"`
-	DNSRecordType     string            `yaml:"dns_record_type,omitempty"`
-	DNSExpected       string            `yaml:"dns_expected,omitempty"`
-	TLSWarnDays       int               `yaml:"tls_warn_days,omitempty"`
-	Tags              []string          `yaml:"tags,omitempty"`
-	Paused            bool              `yaml:"paused,omitempty"`
+	Slug                  string            `yaml:"slug"`
+	Name                  string            `yaml:"name"`
+	Type                  model.MonitorType `yaml:"type"`
+	Target                string            `yaml:"target"`
+	Method                string            `yaml:"method,omitempty"`
+	Headers               map[string]string `yaml:"headers,omitempty"`
+	Body                  string            `yaml:"body,omitempty"`
+	IntervalSeconds       int               `yaml:"interval_seconds,omitempty"`
+	TimeoutMs             int               `yaml:"timeout_ms,omitempty"`
+	Assertions            model.Assertions  `yaml:"assertions,omitempty"`
+	Regions               []string          `yaml:"regions,omitempty"`
+	QuorumThreshold       int               `yaml:"quorum_threshold,omitempty"`
+	FailureThreshold      int               `yaml:"failure_threshold,omitempty"`
+	RecoveryThreshold     int               `yaml:"recovery_threshold,omitempty"`
+	FollowRedirects       *bool             `yaml:"follow_redirects,omitempty"`
+	VerifyTLS             *bool             `yaml:"verify_tls,omitempty"`
+	DNSRecordType         string            `yaml:"dns_record_type,omitempty"`
+	DNSExpected           string            `yaml:"dns_expected,omitempty"`
+	TLSWarnDays           int               `yaml:"tls_warn_days,omitempty"`
+	HeartbeatGraceSeconds int               `yaml:"heartbeat_grace_seconds,omitempty"`
+	Tags                  []string          `yaml:"tags,omitempty"`
+	Paused                bool              `yaml:"paused,omitempty"`
 }
 
 // ChannelSpec is a redacted export representation of a notification channel.
@@ -125,27 +126,28 @@ func Export(ctx context.Context, repo Repository) ([]byte, error) {
 		follow := m.FollowRedirects
 		verify := m.VerifyTLS
 		doc.Monitors = append(doc.Monitors, MonitorSpec{
-			Slug:              m.Slug,
-			Name:              m.Name,
-			Type:              m.Type,
-			Target:            m.Target,
-			Method:            m.Method,
-			Headers:           m.Headers,
-			Body:              m.Body,
-			IntervalSeconds:   m.IntervalSeconds,
-			TimeoutMs:         m.TimeoutMs,
-			Assertions:        m.Assertions,
-			Regions:           m.Regions,
-			QuorumThreshold:   m.QuorumThreshold,
-			FailureThreshold:  m.FailureThreshold,
-			RecoveryThreshold: m.RecoveryThreshold,
-			FollowRedirects:   &follow,
-			VerifyTLS:         &verify,
-			DNSRecordType:     m.DNSRecordType,
-			DNSExpected:       m.DNSExpected,
-			TLSWarnDays:       m.TLSWarnDays,
-			Tags:              m.Tags,
-			Paused:            m.Paused,
+			Slug:                  m.Slug,
+			Name:                  m.Name,
+			Type:                  m.Type,
+			Target:                m.Target,
+			Method:                m.Method,
+			Headers:               m.Headers,
+			Body:                  m.Body,
+			IntervalSeconds:       m.IntervalSeconds,
+			TimeoutMs:             m.TimeoutMs,
+			Assertions:            m.Assertions,
+			Regions:               m.Regions,
+			QuorumThreshold:       m.QuorumThreshold,
+			FailureThreshold:      m.FailureThreshold,
+			RecoveryThreshold:     m.RecoveryThreshold,
+			FollowRedirects:       &follow,
+			VerifyTLS:             &verify,
+			DNSRecordType:         m.DNSRecordType,
+			DNSExpected:           m.DNSExpected,
+			TLSWarnDays:           m.TLSWarnDays,
+			HeartbeatGraceSeconds: m.HeartbeatGraceSeconds,
+			Tags:                  m.Tags,
+			Paused:                m.Paused,
 		})
 	}
 
@@ -224,44 +226,9 @@ func Sync(ctx context.Context, repo Repository, data []byte) (SyncResult, error)
 	}
 
 	for i, ms := range doc.Monitors {
-		if strings.TrimSpace(ms.Name) == "" {
-			return result, fmt.Errorf("monitors[%d]: name is required", i)
-		}
-		slug := ms.Slug
-		if slug == "" {
-			slug = store.Slugify(ms.Name)
-		}
-		follow := true
-		if ms.FollowRedirects != nil {
-			follow = *ms.FollowRedirects
-		}
-		verify := true
-		if ms.VerifyTLS != nil {
-			verify = *ms.VerifyTLS
-		}
-
-		mon := model.Monitor{
-			Slug:              slug,
-			Name:              ms.Name,
-			Type:              ms.Type,
-			Target:            ms.Target,
-			Method:            ms.Method,
-			Headers:           ms.Headers,
-			Body:              ms.Body,
-			IntervalSeconds:   ms.IntervalSeconds,
-			TimeoutMs:         ms.TimeoutMs,
-			Assertions:        ms.Assertions,
-			Regions:           ms.Regions,
-			QuorumThreshold:   ms.QuorumThreshold,
-			FailureThreshold:  ms.FailureThreshold,
-			RecoveryThreshold: ms.RecoveryThreshold,
-			FollowRedirects:   follow,
-			VerifyTLS:         verify,
-			DNSRecordType:     ms.DNSRecordType,
-			DNSExpected:       ms.DNSExpected,
-			TLSWarnDays:       ms.TLSWarnDays,
-			Tags:              ms.Tags,
-			Paused:            ms.Paused,
+		mon, slug, err := monitorFromSpec(i, ms)
+		if err != nil {
+			return result, err
 		}
 		upserted, err := repo.UpsertMonitorBySlug(ctx, mon)
 		if err != nil {
@@ -272,54 +239,103 @@ func Sync(ctx context.Context, repo Repository, data []byte) (SyncResult, error)
 	}
 
 	for i, ps := range doc.StatusPages {
-		if strings.TrimSpace(ps.Title) == "" {
-			return result, fmt.Errorf("status_pages[%d]: title is required", i)
+		if err := syncStatusPage(ctx, repo, i, ps, slugToID, &result); err != nil {
+			return result, err
 		}
-		slug := ps.Slug
-		if slug == "" {
-			slug = store.Slugify(ps.Title)
-		}
-
-		groups := make([]store.StatusPageGroupInput, 0, len(ps.Groups))
-		for gi, gs := range ps.Groups {
-			groupIn := store.StatusPageGroupInput{
-				Name:     gs.Name,
-				Position: gi,
-				Items:    make([]store.StatusPageMonitorInput, 0, len(gs.Items)),
-			}
-			for mi, item := range gs.Items {
-				targetSlug := store.Slugify(item.MonitorSlug)
-				mid, ok := slugToID[targetSlug]
-				if !ok {
-					result.Warnings = append(result.Warnings, fmt.Sprintf("status_pages[%s].groups[%s]: unknown monitor_slug %q skipped", slug, gs.Name, item.MonitorSlug))
-					continue
-				}
-				groupIn.Items = append(groupIn.Items, store.StatusPageMonitorInput{
-					MonitorID:   mid,
-					DisplayName: item.DisplayName,
-					Position:    mi,
-				})
-			}
-			groups = append(groups, groupIn)
-		}
-
-		in := store.StatusPageInput{
-			Slug:         slug,
-			Title:        ps.Title,
-			Description:  ps.Description,
-			CustomDomain: ps.CustomDomain,
-			LogoURL:      ps.LogoURL,
-			AccentColor:  ps.AccentColor,
-			Theme:        ps.Theme,
-			IsPublic:     ps.IsPublic,
-			ShowLatency:  ps.ShowLatency,
-			Groups:       groups,
-		}
-		if _, err := repo.UpsertStatusPageBySlug(ctx, in); err != nil {
-			return result, fmt.Errorf("status_pages[%d] (%s): %w", i, slug, err)
-		}
-		result.StatusPagesSynced++
 	}
 
 	return result, nil
+}
+
+func monitorFromSpec(i int, ms MonitorSpec) (model.Monitor, string, error) {
+	if strings.TrimSpace(ms.Name) == "" {
+		return model.Monitor{}, "", fmt.Errorf("monitors[%d]: name is required", i)
+	}
+	slug := ms.Slug
+	if slug == "" {
+		slug = store.Slugify(ms.Name)
+	}
+	follow := true
+	if ms.FollowRedirects != nil {
+		follow = *ms.FollowRedirects
+	}
+	verify := true
+	if ms.VerifyTLS != nil {
+		verify = *ms.VerifyTLS
+	}
+	return model.Monitor{
+		Slug:                  slug,
+		Name:                  ms.Name,
+		Type:                  ms.Type,
+		Target:                ms.Target,
+		Method:                ms.Method,
+		Headers:               ms.Headers,
+		Body:                  ms.Body,
+		IntervalSeconds:       ms.IntervalSeconds,
+		TimeoutMs:             ms.TimeoutMs,
+		Assertions:            ms.Assertions,
+		Regions:               ms.Regions,
+		QuorumThreshold:       ms.QuorumThreshold,
+		FailureThreshold:      ms.FailureThreshold,
+		RecoveryThreshold:     ms.RecoveryThreshold,
+		FollowRedirects:       follow,
+		VerifyTLS:             verify,
+		DNSRecordType:         ms.DNSRecordType,
+		DNSExpected:           ms.DNSExpected,
+		TLSWarnDays:           ms.TLSWarnDays,
+		HeartbeatGraceSeconds: ms.HeartbeatGraceSeconds,
+		Tags:                  ms.Tags,
+		Paused:                ms.Paused,
+	}, slug, nil
+}
+
+func syncStatusPage(ctx context.Context, repo Repository, i int, ps StatusPageSpec, slugToID map[string]uuid.UUID, result *SyncResult) error {
+	if strings.TrimSpace(ps.Title) == "" {
+		return fmt.Errorf("status_pages[%d]: title is required", i)
+	}
+	slug := ps.Slug
+	if slug == "" {
+		slug = store.Slugify(ps.Title)
+	}
+
+	groups := make([]store.StatusPageGroupInput, 0, len(ps.Groups))
+	for gi, gs := range ps.Groups {
+		groupIn := store.StatusPageGroupInput{
+			Name:     gs.Name,
+			Position: gi,
+			Items:    make([]store.StatusPageMonitorInput, 0, len(gs.Items)),
+		}
+		for mi, item := range gs.Items {
+			targetSlug := store.Slugify(item.MonitorSlug)
+			mid, ok := slugToID[targetSlug]
+			if !ok {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("status_pages[%s].groups[%s]: unknown monitor_slug %q skipped", slug, gs.Name, item.MonitorSlug))
+				continue
+			}
+			groupIn.Items = append(groupIn.Items, store.StatusPageMonitorInput{
+				MonitorID:   mid,
+				DisplayName: item.DisplayName,
+				Position:    mi,
+			})
+		}
+		groups = append(groups, groupIn)
+	}
+
+	in := store.StatusPageInput{
+		Slug:         slug,
+		Title:        ps.Title,
+		Description:  ps.Description,
+		CustomDomain: ps.CustomDomain,
+		LogoURL:      ps.LogoURL,
+		AccentColor:  ps.AccentColor,
+		Theme:        ps.Theme,
+		IsPublic:     ps.IsPublic,
+		ShowLatency:  ps.ShowLatency,
+		Groups:       groups,
+	}
+	if _, err := repo.UpsertStatusPageBySlug(ctx, in); err != nil {
+		return fmt.Errorf("status_pages[%d] (%s): %w", i, slug, err)
+	}
+	result.StatusPagesSynced++
+	return nil
 }

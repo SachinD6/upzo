@@ -25,6 +25,7 @@ var (
 	ErrNotFound   = errors.New("not found")
 	ErrConflict   = errors.New("conflict")
 	ErrValidation = errors.New("validation")
+	ErrLastAdmin  = errors.New("cannot delete the last admin")
 )
 
 func invalidf(format string, args ...any) error {
@@ -34,6 +35,14 @@ func invalidf(format string, args ...any) error {
 var nonSlugChars = regexp.MustCompile(`[^a-z0-9]+`)
 
 var customDomainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
+
+func normalizeDomainTarget(raw string) (string, error) {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if d == "" || len(d) > 253 || !customDomainRe.MatchString(d) || !strings.Contains(d, ".") {
+		return "", invalidf("invalid domain target %q", raw)
+	}
+	return d, nil
+}
 
 func normalizeCustomDomain(raw string) (string, error) {
 	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
@@ -79,7 +88,9 @@ type APIKey struct {
 // UserWithHash is used internally during login verification.
 type UserWithHash struct {
 	model.User
-	PasswordHash string
+	PasswordHash      string
+	TOTPSecret        string `json:"-"`
+	TOTPPendingSecret string `json:"-"`
 }
 
 // MonitorFilter defines query filters for listing monitors.
@@ -205,9 +216,9 @@ func (s *Store) SetupAdmin(ctx context.Context, email, name, passwordHash string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO users (email, name, password_hash, role)
 		VALUES (LOWER($1), $2, $3, 'admin')
-		RETURNING id, email, name, role, created_at
+		RETURNING id, email, name, role, totp_enabled, created_at
 	`, strings.TrimSpace(email), strings.TrimSpace(name), passwordHash).
-		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.CreatedAt)
+		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.CreatedAt)
 	if err != nil {
 		return model.User{}, mapErr(err)
 	}
@@ -219,29 +230,154 @@ func (s *Store) SetupAdmin(ctx context.Context, email, name, passwordHash string
 
 func (s *Store) CreateUser(ctx context.Context, email, name, passwordHash, role string) (model.User, error) {
 	if role == "" {
-		role = "admin"
+		role = "member"
+	}
+	switch role {
+	case "admin", "member", "viewer":
+	default:
+		return model.User{}, invalidf("invalid role %q", role)
 	}
 	var u model.User
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO users (email, name, password_hash, role)
 		VALUES (LOWER($1), $2, $3, $4)
-		RETURNING id, email, name, role, created_at
+		RETURNING id, email, name, role, totp_enabled, created_at
 	`, strings.TrimSpace(email), strings.TrimSpace(name), passwordHash, role).
-		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.CreatedAt)
+		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.CreatedAt)
 	if err != nil {
 		return model.User{}, mapErr(err)
 	}
 	return u, nil
 }
 
+func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, email, name, role, totp_enabled, created_at
+		FROM users ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	users := make([]model.User, 0)
+	for rows.Next() {
+		var u model.User
+		if err := rows.Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		users = append(users, u)
+	}
+	return users, rows.Err()
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id uuid.UUID) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var role string
+	err = tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 FOR UPDATE`, id).Scan(&role)
+	if err != nil {
+		return mapErr(err)
+	}
+	if role == "admin" {
+		var admins int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
+			return err
+		}
+		if admins <= 1 {
+			return ErrLastAdmin
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) GetUserAuthByID(ctx context.Context, id uuid.UUID) (UserWithHash, error) {
+	var u UserWithHash
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, email, name, role, totp_enabled, password_hash, totp_secret, totp_pending_secret, created_at
+		FROM users WHERE id = $1
+	`, id).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.CreatedAt)
+	if err != nil {
+		return UserWithHash{}, mapErr(err)
+	}
+	return u, nil
+}
+
+func (s *Store) SetTOTPPendingSecret(ctx context.Context, userID uuid.UUID, secret string) error {
+	ct, err := s.pool.Exec(ctx, `UPDATE users SET totp_pending_secret = $2 WHERE id = $1`, userID, secret)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) EnableTOTP(ctx context.Context, userID uuid.UUID) error {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE users SET totp_enabled = true, totp_secret = totp_pending_secret, totp_pending_secret = ''
+		WHERE id = $1 AND totp_pending_secret <> ''
+	`, userID)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DisableTOTP(ctx context.Context, userID uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE users SET totp_enabled = false, totp_secret = '', totp_pending_secret = ''
+		WHERE id = $1
+	`, userID)
+	return err
+}
+
+func (s *Store) CreatePendingLogin(ctx context.Context, tokenHash []byte, userID uuid.UUID, expiresAt time.Time) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO two_fa_pending_logins (token_hash, user_id, expires_at)
+		VALUES ($1, $2, $3)
+	`, tokenHash, userID, expiresAt.UTC())
+	return err
+}
+
+func (s *Store) GetPendingLoginUser(ctx context.Context, tokenHash []byte) (UserWithHash, error) {
+	var u UserWithHash
+	err := s.pool.QueryRow(ctx, `
+		SELECT u.id, u.email, u.name, u.role, u.totp_enabled, u.password_hash, u.totp_secret, u.totp_pending_secret, u.created_at
+		FROM two_fa_pending_logins p
+		JOIN users u ON u.id = p.user_id
+		WHERE p.token_hash = $1 AND p.expires_at > now()
+	`, tokenHash).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.CreatedAt)
+	if err != nil {
+		return UserWithHash{}, mapErr(err)
+	}
+	return u, nil
+}
+
+func (s *Store) DeletePendingLoginsForUser(ctx context.Context, userID uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM two_fa_pending_logins WHERE user_id = $1`, userID)
+	return err
+}
+
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (UserWithHash, error) {
 	var u UserWithHash
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, name, role, password_hash, created_at
+		SELECT id, email, name, role, totp_enabled, password_hash, totp_secret, totp_pending_secret, created_at
 		FROM users
 		WHERE email = LOWER($1)
 	`, strings.TrimSpace(email)).
-		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.PasswordHash, &u.CreatedAt)
+		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.CreatedAt)
 	if err != nil {
 		return UserWithHash{}, mapErr(err)
 	}
@@ -251,9 +387,9 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (UserWithHash,
 func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (model.User, error) {
 	var u model.User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, name, role, created_at
+		SELECT id, email, name, role, totp_enabled, created_at
 		FROM users WHERE id = $1
-	`, id).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.CreatedAt)
+	`, id).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.CreatedAt)
 	if err != nil {
 		return model.User{}, mapErr(err)
 	}
@@ -271,11 +407,11 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, userID uuid
 func (s *Store) GetUserBySessionHash(ctx context.Context, tokenHash []byte) (model.User, error) {
 	var u model.User
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.id, u.email, u.name, u.role, u.created_at
+		SELECT u.id, u.email, u.name, u.role, u.totp_enabled, u.created_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1 AND s.expires_at > now()
-	`, tokenHash).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.CreatedAt)
+	`, tokenHash).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.CreatedAt)
 	if err != nil {
 		return model.User{}, mapErr(err)
 	}
@@ -331,11 +467,11 @@ func (s *Store) VerifyAPIKey(ctx context.Context, keyHash []byte) (model.User, e
 	var u model.User
 	var keyID uuid.UUID
 	err := s.pool.QueryRow(ctx, `
-		SELECT k.id, u.id, u.email, u.name, u.role, u.created_at
+		SELECT k.id, u.id, u.email, u.name, u.role, u.totp_enabled, u.created_at
 		FROM api_keys k
 		JOIN users u ON u.id = k.user_id
 		WHERE k.key_hash = $1
-	`, keyHash).Scan(&keyID, &u.ID, &u.Email, &u.Name, &u.Role, &u.CreatedAt)
+	`, keyHash).Scan(&keyID, &u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.CreatedAt)
 	if err != nil {
 		return model.User{}, mapErr(err)
 	}
@@ -472,7 +608,7 @@ const monitorSelectCols = `
 	m.interval_seconds, m.timeout_ms, m.assertions, m.regions,
 	m.quorum_threshold, m.failure_threshold, m.recovery_threshold,
 	m.follow_redirects, m.verify_tls, m.dns_record_type, m.dns_expected,
-	m.tls_warn_days, m.heartbeat_token, m.tags, m.status, m.paused,
+	m.tls_warn_days, m.heartbeat_grace_seconds, m.heartbeat_token, m.tags, m.status, m.paused,
 	m.consecutive_failures, m.consecutive_successes,
 	m.last_checked_at, m.last_latency_ms, m.last_error, m.last_tls_expiry,
 	m.next_run_at, m.created_at, m.updated_at
@@ -487,7 +623,7 @@ func scanMonitor(row pgx.Row) (model.Monitor, error) {
 		&m.IntervalSeconds, &m.TimeoutMs, &assertionsRaw, &m.Regions,
 		&m.QuorumThreshold, &m.FailureThreshold, &m.RecoveryThreshold,
 		&m.FollowRedirects, &m.VerifyTLS, &m.DNSRecordType, &m.DNSExpected,
-		&m.TLSWarnDays, &m.HeartbeatToken, &m.Tags, &mStatus, &m.Paused,
+		&m.TLSWarnDays, &m.HeartbeatGraceSeconds, &m.HeartbeatToken, &m.Tags, &mStatus, &m.Paused,
 		&m.ConsecutiveFailures, &m.ConsecutiveSuccesses,
 		&m.LastCheckedAt, &m.LastLatencyMs, &m.LastError, &m.LastTLSExpiry,
 		&m.NextRunAt, &m.CreatedAt, &m.UpdatedAt,
@@ -514,6 +650,20 @@ func scanMonitor(row pgx.Row) (model.Monitor, error) {
 }
 
 func normalizeMonitorDefaults(m *model.Monitor) error {
+	if err := normalizeMonitorIdentity(m); err != nil {
+		return err
+	}
+	if err := normalizeMonitorTarget(m); err != nil {
+		return err
+	}
+	if err := normalizeMonitorTiming(m); err != nil {
+		return err
+	}
+	normalizeMonitorThresholds(m)
+	return ensureHeartbeatToken(m)
+}
+
+func normalizeMonitorIdentity(m *model.Monitor) error {
 	m.Name = strings.TrimSpace(m.Name)
 	if m.Name == "" {
 		return invalidf("monitor name is required")
@@ -527,10 +677,14 @@ func normalizeMonitorDefaults(m *model.Monitor) error {
 		m.Type = model.MonitorHTTP
 	}
 	switch m.Type {
-	case model.MonitorHTTP, model.MonitorTCP, model.MonitorDNS, model.MonitorTLS, model.MonitorHeartbeat:
+	case model.MonitorHTTP, model.MonitorTCP, model.MonitorDNS, model.MonitorTLS, model.MonitorHeartbeat, model.MonitorPing, model.MonitorDomain:
+		return nil
 	default:
 		return invalidf("invalid monitor type %q", m.Type)
 	}
+}
+
+func normalizeMonitorTarget(m *model.Monitor) error {
 	m.Target = strings.TrimSpace(m.Target)
 	if m.Type != model.MonitorHeartbeat && m.Target == "" {
 		return invalidf("monitor target is required")
@@ -538,6 +692,18 @@ func normalizeMonitorDefaults(m *model.Monitor) error {
 	if m.Type == model.MonitorHeartbeat && m.Target == "" {
 		m.Target = "heartbeat://" + m.Slug
 	}
+	if m.Type != model.MonitorDomain {
+		return nil
+	}
+	domain, err := normalizeDomainTarget(m.Target)
+	if err != nil {
+		return err
+	}
+	m.Target = domain
+	return nil
+}
+
+func normalizeMonitorTiming(m *model.Monitor) error {
 	if m.Method == "" {
 		m.Method = "GET"
 	}
@@ -557,6 +723,13 @@ func normalizeMonitorDefaults(m *model.Monitor) error {
 	if m.TimeoutMs < 500 || m.TimeoutMs > 60000 {
 		return invalidf("timeout_ms must be between 500 and 60000")
 	}
+	if m.HeartbeatGraceSeconds < 0 {
+		return invalidf("heartbeat_grace_seconds must be >= 0")
+	}
+	return nil
+}
+
+func normalizeMonitorThresholds(m *model.Monitor) {
 	if m.Type == model.MonitorHTTP && len(m.Assertions.StatusCodes) == 0 {
 		m.Assertions.StatusCodes = []int{200}
 	}
@@ -584,13 +757,17 @@ func normalizeMonitorDefaults(m *model.Monitor) error {
 	if m.Tags == nil {
 		m.Tags = []string{}
 	}
-	if m.Type == model.MonitorHeartbeat && (m.HeartbeatToken == nil || *m.HeartbeatToken == "") {
-		tok, err := auth.GenerateHeartbeatToken()
-		if err != nil {
-			return err
-		}
-		m.HeartbeatToken = &tok
+}
+
+func ensureHeartbeatToken(m *model.Monitor) error {
+	if m.Type != model.MonitorHeartbeat || (m.HeartbeatToken != nil && *m.HeartbeatToken != "") {
+		return nil
 	}
+	tok, err := auth.GenerateHeartbeatToken()
+	if err != nil {
+		return err
+	}
+	m.HeartbeatToken = &tok
 	return nil
 }
 
@@ -663,7 +840,7 @@ func (s *Store) ListMonitors(ctx context.Context, f MonitorFilter) ([]model.Moni
 			&m.IntervalSeconds, &m.TimeoutMs, &assertionsRaw, &m.Regions,
 			&m.QuorumThreshold, &m.FailureThreshold, &m.RecoveryThreshold,
 			&m.FollowRedirects, &m.VerifyTLS, &m.DNSRecordType, &m.DNSExpected,
-			&m.TLSWarnDays, &m.HeartbeatToken, &m.Tags, &mStatus, &m.Paused,
+			&m.TLSWarnDays, &m.HeartbeatGraceSeconds, &m.HeartbeatToken, &m.Tags, &mStatus, &m.Paused,
 			&m.ConsecutiveFailures, &m.ConsecutiveSuccesses,
 			&m.LastCheckedAt, &m.LastLatencyMs, &m.LastError, &m.LastTLSExpiry,
 			&m.NextRunAt, &m.CreatedAt, &m.UpdatedAt,
@@ -748,7 +925,7 @@ func (s *Store) GetMonitor(ctx context.Context, id uuid.UUID) (model.Monitor, er
 		&m.IntervalSeconds, &m.TimeoutMs, &assertionsRaw, &m.Regions,
 		&m.QuorumThreshold, &m.FailureThreshold, &m.RecoveryThreshold,
 		&m.FollowRedirects, &m.VerifyTLS, &m.DNSRecordType, &m.DNSExpected,
-		&m.TLSWarnDays, &m.HeartbeatToken, &m.Tags, &mStatus, &m.Paused,
+		&m.TLSWarnDays, &m.HeartbeatGraceSeconds, &m.HeartbeatToken, &m.Tags, &mStatus, &m.Paused,
 		&m.ConsecutiveFailures, &m.ConsecutiveSuccesses,
 		&m.LastCheckedAt, &m.LastLatencyMs, &m.LastError, &m.LastTLSExpiry,
 		&m.NextRunAt, &m.CreatedAt, &m.UpdatedAt,
@@ -839,13 +1016,13 @@ func (s *Store) CreateMonitor(ctx context.Context, input model.Monitor) (model.M
 			interval_seconds, timeout_ms, assertions, regions,
 			quorum_threshold, failure_threshold, recovery_threshold,
 			follow_redirects, verify_tls, dns_record_type, dns_expected,
-			tls_warn_days, heartbeat_token, tags, status, paused, next_run_at
+			tls_warn_days, heartbeat_grace_seconds, heartbeat_token, tags, status, paused, next_run_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11,
 			$12, $13, $14,
 			$15, $16, $17, $18,
-			$19, $20, $21, $22, $23, now()
+			$19, $20, $21, $22, $23, $24, now()
 		)
 		RETURNING %s
 	`, strings.ReplaceAll(monitorSelectCols, "m.", ""))
@@ -855,7 +1032,7 @@ func (s *Store) CreateMonitor(ctx context.Context, input model.Monitor) (model.M
 		input.IntervalSeconds, input.TimeoutMs, assertionsJSON, input.Regions,
 		input.QuorumThreshold, input.FailureThreshold, input.RecoveryThreshold,
 		input.FollowRedirects, input.VerifyTLS, input.DNSRecordType, input.DNSExpected,
-		input.TLSWarnDays, input.HeartbeatToken, input.Tags, string(status), input.Paused,
+		input.TLSWarnDays, input.HeartbeatGraceSeconds, input.HeartbeatToken, input.Tags, string(status), input.Paused,
 	))
 	if err != nil {
 		return model.Monitor{}, mapErr(err)
@@ -913,8 +1090,8 @@ func (s *Store) UpdateMonitor(ctx context.Context, id uuid.UUID, input model.Mon
 			interval_seconds = $9, timeout_ms = $10, assertions = $11, regions = $12,
 			quorum_threshold = $13, failure_threshold = $14, recovery_threshold = $15,
 			follow_redirects = $16, verify_tls = $17, dns_record_type = $18, dns_expected = $19,
-			tls_warn_days = $20, heartbeat_token = $21, tags = $22, paused = $23, status = $24,
-			next_run_at = CASE WHEN $23 THEN next_run_at ELSE now() END,
+			tls_warn_days = $20, heartbeat_grace_seconds = $21, heartbeat_token = $22, tags = $23, paused = $24, status = $25,
+			next_run_at = CASE WHEN $24 THEN next_run_at ELSE now() END,
 			updated_at = now()
 		WHERE id = $1
 		RETURNING %s
@@ -925,42 +1102,54 @@ func (s *Store) UpdateMonitor(ctx context.Context, id uuid.UUID, input model.Mon
 		input.IntervalSeconds, input.TimeoutMs, assertionsJSON, input.Regions,
 		input.QuorumThreshold, input.FailureThreshold, input.RecoveryThreshold,
 		input.FollowRedirects, input.VerifyTLS, input.DNSRecordType, input.DNSExpected,
-		input.TLSWarnDays, input.HeartbeatToken, input.Tags, input.Paused, string(newStatus),
+		input.TLSWarnDays, input.HeartbeatGraceSeconds, input.HeartbeatToken, input.Tags, input.Paused, string(newStatus),
 	))
 	if err != nil {
 		return model.Monitor{}, mapErr(err)
 	}
 
-	if input.Type != model.MonitorHeartbeat {
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM monitor_region_state
-			WHERE monitor_id = $1 AND NOT (region = ANY($2))
-		`, id, input.Regions); err != nil {
-			return model.Monitor{}, err
-		}
+	if err := pruneMonitorRegions(ctx, tx, id, input); err != nil {
+		return model.Monitor{}, err
 	}
-
-	if input.ChannelIDs != nil {
-		if _, err := tx.Exec(ctx, `DELETE FROM monitor_channels WHERE monitor_id = $1`, id); err != nil {
-			return model.Monitor{}, err
-		}
-		for _, cid := range input.ChannelIDs {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO monitor_channels (monitor_id, channel_id)
-				VALUES ($1, $2) ON CONFLICT DO NOTHING
-			`, id, cid); err != nil {
-				return model.Monitor{}, err
-			}
-		}
-		updated.ChannelIDs = input.ChannelIDs
-	} else {
-		updated.ChannelIDs = existing.ChannelIDs
+	if err := replaceMonitorChannels(ctx, tx, id, &updated, existing, input.ChannelIDs); err != nil {
+		return model.Monitor{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return model.Monitor{}, err
 	}
 	return updated, nil
+}
+
+func pruneMonitorRegions(ctx context.Context, tx pgx.Tx, id uuid.UUID, input model.Monitor) error {
+	if input.Type == model.MonitorHeartbeat {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		DELETE FROM monitor_region_state
+		WHERE monitor_id = $1 AND NOT (region = ANY($2))
+	`, id, input.Regions)
+	return err
+}
+
+func replaceMonitorChannels(ctx context.Context, tx pgx.Tx, id uuid.UUID, updated *model.Monitor, existing model.Monitor, channelIDs []uuid.UUID) error {
+	if channelIDs == nil {
+		updated.ChannelIDs = existing.ChannelIDs
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM monitor_channels WHERE monitor_id = $1`, id); err != nil {
+		return err
+	}
+	for _, cid := range channelIDs {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO monitor_channels (monitor_id, channel_id)
+			VALUES ($1, $2) ON CONFLICT DO NOTHING
+		`, id, cid); err != nil {
+			return err
+		}
+	}
+	updated.ChannelIDs = channelIDs
+	return nil
 }
 
 func (s *Store) UpsertMonitorBySlug(ctx context.Context, input model.Monitor) (model.Monitor, error) {
@@ -1350,12 +1539,12 @@ func (s *Store) RecordCheckResult(ctx context.Context, r model.CheckResult) erro
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO monitor_hourly_rollups (bucket, monitor_id, total_checks, ok_checks, avg_latency_ms, p95_latency_ms, min_latency_ms, max_latency_ms)
-		VALUES ($1, $2, 1, $3, $4, $4, $4, $4)
+		VALUES ($1, $2, 1, $3, $4::float8, $4::float8, $4::int, $4::int)
 		ON CONFLICT (monitor_id, bucket) DO UPDATE SET
-			avg_latency_ms = (monitor_hourly_rollups.avg_latency_ms * monitor_hourly_rollups.total_checks + $4) / (monitor_hourly_rollups.total_checks + 1),
-			p95_latency_ms = GREATEST(monitor_hourly_rollups.p95_latency_ms, $4),
-			min_latency_ms = LEAST(monitor_hourly_rollups.min_latency_ms, $4),
-			max_latency_ms = GREATEST(monitor_hourly_rollups.max_latency_ms, $4),
+			avg_latency_ms = (monitor_hourly_rollups.avg_latency_ms * monitor_hourly_rollups.total_checks + $4::float8) / (monitor_hourly_rollups.total_checks + 1),
+			p95_latency_ms = GREATEST(monitor_hourly_rollups.p95_latency_ms, $4::float8),
+			min_latency_ms = LEAST(monitor_hourly_rollups.min_latency_ms, $4::int),
+			max_latency_ms = GREATEST(monitor_hourly_rollups.max_latency_ms, $4::int),
 			total_checks = monitor_hourly_rollups.total_checks + 1,
 			ok_checks = monitor_hourly_rollups.ok_checks + $3
 	`, bucket, r.MonitorID, okInt, r.LatencyMs); err != nil {
@@ -1753,9 +1942,7 @@ func (s *Store) AcknowledgeIncident(ctx context.Context, incidentID uuid.UUID, b
 
 func (s *Store) ListMaintenanceWindows(ctx context.Context) ([]model.MaintenanceWindow, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, title, message, monitor_ids, starts_at, ends_at,
-		       (now() >= starts_at AND now() <= ends_at) AS active,
-		       created_at
+		SELECT id, title, message, monitor_ids, starts_at, ends_at, recurrence, created_at
 		FROM maintenance_windows
 		ORDER BY starts_at DESC
 		LIMIT 100
@@ -1765,15 +1952,17 @@ func (s *Store) ListMaintenanceWindows(ctx context.Context) ([]model.Maintenance
 	}
 	defer rows.Close()
 
+	now := time.Now().UTC()
 	out := make([]model.MaintenanceWindow, 0)
 	for rows.Next() {
 		var w model.MaintenanceWindow
-		if err := rows.Scan(&w.ID, &w.Title, &w.Message, &w.MonitorIDs, &w.StartsAt, &w.EndsAt, &w.Active, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Title, &w.Message, &w.MonitorIDs, &w.StartsAt, &w.EndsAt, &w.Recurrence, &w.CreatedAt); err != nil {
 			return nil, err
 		}
 		if w.MonitorIDs == nil {
 			w.MonitorIDs = []uuid.UUID{}
 		}
+		w.Active = model.MaintenanceWindowActive(w.StartsAt, w.EndsAt, w.Recurrence, now)
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -1787,25 +1976,47 @@ func (s *Store) CreateMaintenanceWindow(ctx context.Context, w model.Maintenance
 	if !w.EndsAt.After(w.StartsAt) {
 		return model.MaintenanceWindow{}, invalidf("ends_at must be after starts_at")
 	}
+	w.Recurrence = strings.TrimSpace(w.Recurrence)
+	if !model.ValidMaintenanceRecurrence(w.Recurrence) {
+		return model.MaintenanceWindow{}, invalidf("recurrence must be empty, daily, or weekly")
+	}
+	if err := validateMaintenanceDuration(w.StartsAt, w.EndsAt, w.Recurrence); err != nil {
+		return model.MaintenanceWindow{}, err
+	}
 	if w.MonitorIDs == nil {
 		w.MonitorIDs = []uuid.UUID{}
 	}
 
 	var out model.MaintenanceWindow
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO maintenance_windows (title, message, monitor_ids, starts_at, ends_at)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, title, message, monitor_ids, starts_at, ends_at,
-		          (now() >= starts_at AND now() <= ends_at) AS active, created_at
-	`, w.Title, w.Message, w.MonitorIDs, w.StartsAt.UTC(), w.EndsAt.UTC()).
-		Scan(&out.ID, &out.Title, &out.Message, &out.MonitorIDs, &out.StartsAt, &out.EndsAt, &out.Active, &out.CreatedAt)
+		INSERT INTO maintenance_windows (title, message, monitor_ids, starts_at, ends_at, recurrence)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, title, message, monitor_ids, starts_at, ends_at, recurrence, created_at
+	`, w.Title, w.Message, w.MonitorIDs, w.StartsAt.UTC(), w.EndsAt.UTC(), w.Recurrence).
+		Scan(&out.ID, &out.Title, &out.Message, &out.MonitorIDs, &out.StartsAt, &out.EndsAt, &out.Recurrence, &out.CreatedAt)
 	if err != nil {
 		return model.MaintenanceWindow{}, mapErr(err)
 	}
 	if out.MonitorIDs == nil {
 		out.MonitorIDs = []uuid.UUID{}
 	}
+	out.Active = model.MaintenanceWindowActive(out.StartsAt, out.EndsAt, out.Recurrence, time.Now().UTC())
 	return out, nil
+}
+
+func validateMaintenanceDuration(startsAt, endsAt time.Time, recurrence string) error {
+	duration := endsAt.Sub(startsAt)
+	switch recurrence {
+	case "daily":
+		if duration >= 24*time.Hour {
+			return invalidf("daily maintenance must be shorter than 24 hours")
+		}
+	case "weekly":
+		if duration >= 7*24*time.Hour {
+			return invalidf("weekly maintenance must be shorter than 7 days")
+		}
+	}
+	return nil
 }
 
 func (s *Store) DeleteMaintenanceWindow(ctx context.Context, id uuid.UUID) error {
@@ -1824,14 +2035,17 @@ func (s *Store) DeleteMaintenanceWindow(ctx context.Context, id uuid.UUID) error
 // ---------------------------------------------------------------------------
 
 var secretConfigKeys = map[string]bool{
-	"bot_token":   true,
-	"token":       true,
-	"webhook_url": true,
-	"url":         true,
-	"secret":      true,
-	"password":    true,
-	"smtp_pass":   true,
-	"api_key":     true,
+	"bot_token":       true,
+	"token":           true,
+	"webhook_url":     true,
+	"url":             true,
+	"secret":          true,
+	"password":        true,
+	"smtp_pass":       true,
+	"api_key":         true,
+	"routing_key":     true,
+	"integration_key": true,
+	"genie_key":       true,
 }
 
 const redactedPlaceholder = "••••••••"
@@ -1944,16 +2158,14 @@ func (s *Store) CreateChannel(ctx context.Context, ch model.NotificationChannel)
 	if ch.Name == "" {
 		return model.NotificationChannel{}, invalidf("channel name is required")
 	}
-	switch ch.Type {
-	case model.ChannelTelegram, model.ChannelDiscord, model.ChannelSlack, model.ChannelWebhook, model.ChannelEmail:
-	default:
+	if !validChannelType(ch.Type) {
 		return model.NotificationChannel{}, invalidf("invalid channel type %q", ch.Type)
 	}
 	if len(ch.Config) == 0 {
 		ch.Config = json.RawMessage("{}")
 	}
 	if len(ch.Events) == 0 {
-		ch.Events = []string{"down", "recovered", "degraded", "tls_expiring"}
+		ch.Events = []string{"down", "recovered", "degraded", "tls_expiring", "domain_expiring"}
 	}
 
 	var out model.NotificationChannel
@@ -1985,9 +2197,7 @@ func (s *Store) UpdateChannel(ctx context.Context, id uuid.UUID, ch model.Notifi
 	if typ == "" {
 		typ = existing.Type
 	}
-	switch typ {
-	case model.ChannelTelegram, model.ChannelDiscord, model.ChannelSlack, model.ChannelWebhook, model.ChannelEmail:
-	default:
+	if !validChannelType(typ) {
 		return model.NotificationChannel{}, invalidf("invalid channel type %q", typ)
 	}
 	cfg := existing.Config
@@ -2014,6 +2224,15 @@ func (s *Store) UpdateChannel(ctx context.Context, id uuid.UUID, ch model.Notifi
 	out.Type = model.ChannelType(outTyp)
 	out.Config = RedactChannelConfig(out.Config)
 	return out, nil
+}
+
+func validChannelType(t model.ChannelType) bool {
+	switch t {
+	case model.ChannelTelegram, model.ChannelDiscord, model.ChannelSlack, model.ChannelWebhook, model.ChannelEmail, model.ChannelPagerDuty, model.ChannelOpsgenie:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Store) DeleteChannel(ctx context.Context, id uuid.UUID) error {
@@ -2679,7 +2898,7 @@ func (s *Store) BuildPublicStatusPayload(ctx context.Context, slug string) (mode
 	if err == nil {
 		cutoff := time.Now().UTC().AddDate(0, 0, -7)
 		for _, w := range allMaint {
-			if w.EndsAt.Before(cutoff) {
+			if w.Recurrence == "" && w.EndsAt.Before(cutoff) {
 				continue
 			}
 			if len(w.MonitorIDs) > 0 && len(monitorSet) > 0 {
