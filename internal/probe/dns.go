@@ -108,12 +108,23 @@ func normalizeDNSValue(s string) string {
 	return s
 }
 
-func stripScheme(target string) string {
+func stripSchemeHostPort(target string) string {
 	if i := strings.Index(target, "://"); i >= 0 {
 		target = target[i+3:]
 	}
 	if i := strings.IndexAny(target, "/?#"); i >= 0 {
 		target = target[:i]
+	}
+	return target
+}
+
+func stripScheme(target string) string {
+	target = stripSchemeHostPort(target)
+	if host, _, err := net.SplitHostPort(target); err == nil {
+		return host
+	}
+	if strings.HasPrefix(target, "[") && strings.HasSuffix(target, "]") {
+		return strings.TrimSuffix(strings.TrimPrefix(target, "["), "]")
 	}
 	return target
 }

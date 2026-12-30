@@ -103,6 +103,7 @@ export interface MonitorPayload {
   dns_expected?: string;
   tls_warn_days?: number;
   heartbeat_grace_seconds?: number;
+  paused?: boolean;
   tags?: string[];
   channel_ids?: string[];
 }

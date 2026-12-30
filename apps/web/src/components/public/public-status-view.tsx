@@ -14,7 +14,9 @@ import {
   Clock,
   Lock,
   Mail,
+  Moon,
   Rss,
+  Sun,
   Webhook,
 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
@@ -32,7 +34,6 @@ import {
   OVERALL_STATUS_META,
 } from "@/lib/status";
 import { BrandMark } from "@/components/brand-mark";
-import { ThemeToggle } from "@/components/theme-toggle";
 import { Surface } from "@/components/ui/surface";
 import { SegmentedControl } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -48,11 +49,13 @@ import { useToast } from "@/components/ui/toast";
 import type { PublicStatusPayload } from "@/lib/types";
 
 type SubscribeMode = "email" | "webhook";
+type ScopedTheme = "light" | "dark";
 
 export function PublicStatusView({ slug }: { slug: string }) {
   const toast = useToast();
-  const { setTheme } = useTheme();
+  const { resolvedTheme } = useTheme();
   const etagRef = useRef<string | null>(null);
+  const storageKey = `upzo-status-theme:${slug}`;
 
   const [data, setData] = useState<PublicStatusPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -62,6 +65,8 @@ export function PublicStatusView({ slug }: { slug: string }) {
   const [unlockPassword, setUnlockPassword] = useState("");
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
+  const [visitorTheme, setVisitorTheme] = useState<ScopedTheme | null>(null);
+  const [mounted, setMounted] = useState(false);
 
   // Subscribe modal
   const [subOpen, setSubOpen] = useState(false);
@@ -69,6 +74,68 @@ export function PublicStatusView({ slug }: { slug: string }) {
   const [subTarget, setSubTarget] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [subError, setSubError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMounted(true);
+    try {
+      const saved = window.localStorage.getItem(storageKey);
+      if (saved === "light" || saved === "dark") {
+        setVisitorTheme(saved);
+      } else {
+        setVisitorTheme(null);
+      }
+    } catch {
+      setVisitorTheme(null);
+    }
+  }, [storageKey]);
+
+  const pageTheme = data?.page?.theme;
+  const effectiveTheme: ScopedTheme =
+    visitorTheme ??
+    (pageTheme === "light" || pageTheme === "dark"
+      ? pageTheme
+      : resolvedTheme === "dark"
+        ? "dark"
+        : "light");
+
+  const toggleScopedTheme = () => {
+    const next: ScopedTheme = effectiveTheme === "dark" ? "light" : "dark";
+    setVisitorTheme(next);
+    try {
+      window.localStorage.setItem(storageKey, next);
+    } catch {
+      // Ignore storage quota/access errors
+    }
+  };
+
+  const renderScopedThemeToggle = () => (
+    <button
+      type="button"
+      onClick={toggleScopedTheme}
+      aria-label={
+        mounted && effectiveTheme === "dark"
+          ? "Switch to light theme"
+          : "Switch to dark theme"
+      }
+      title={mounted && effectiveTheme === "dark" ? "Light mode" : "Dark mode"}
+      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface text-secondary hover:text-ink hover:bg-subtle transition-colors cursor-pointer"
+    >
+      {mounted ? (
+        effectiveTheme === "dark" ? (
+          <Sun className="h-3.5 w-3.5" strokeWidth={1.6} />
+        ) : (
+          <Moon className="h-3.5 w-3.5" strokeWidth={1.6} />
+        )
+      ) : (
+        <span className="h-3.5 w-3.5" />
+      )}
+    </button>
+  );
+
+  const scopeThemeClass = mounted ? effectiveTheme : undefined;
+  const scopeThemeStyle = mounted
+    ? ({ colorScheme: effectiveTheme } as React.CSSProperties)
+    : undefined;
 
   const fetchStatus = useCallback(
     async (initial = false) => {
@@ -113,20 +180,13 @@ export function PublicStatusView({ slug }: { slug: string }) {
   useEffect(() => {
     etagRef.current = null;
     fetchStatus(true);
-    const interval = setInterval(() => fetchStatus(false), 30000);
-    return () => clearInterval(interval);
   }, [fetchStatus]);
 
   useEffect(() => {
-    const pageTheme = data?.page?.theme;
-    if (
-      pageTheme === "light" ||
-      pageTheme === "dark" ||
-      pageTheme === "system"
-    ) {
-      setTheme(pageTheme);
-    }
-  }, [data?.page?.theme, setTheme]);
+    if (locked) return;
+    const interval = setInterval(() => fetchStatus(false), 30000);
+    return () => clearInterval(interval);
+  }, [fetchStatus, locked]);
 
   const handleSubscribe = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -199,7 +259,10 @@ export function PublicStatusView({ slug }: { slug: string }) {
 
   if (loading) {
     return (
-      <div className="min-h-dvh bg-shell">
+      <div
+        className={cn("min-h-dvh bg-shell", scopeThemeClass)}
+        style={scopeThemeStyle}
+      >
         <div className="border-b border-border bg-surface/85">
           <div className="mx-auto flex w-full max-w-[880px] items-center justify-between px-5 py-4">
             <div className="flex items-center gap-3">
@@ -223,7 +286,13 @@ export function PublicStatusView({ slug }: { slug: string }) {
 
   if (locked) {
     return (
-      <div className="relative min-h-dvh bg-shell flex flex-col overflow-hidden">
+      <div
+        className={cn(
+          "relative min-h-dvh bg-shell flex flex-col overflow-hidden",
+          scopeThemeClass,
+        )}
+        style={scopeThemeStyle}
+      >
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-x-0 top-0 h-[340px] upzo-grid-bg opacity-65"
@@ -233,7 +302,7 @@ export function PublicStatusView({ slug }: { slug: string }) {
             <BrandMark size={22} />
             <span>{data?.page?.title || "Upzo Status"}</span>
           </div>
-          <ThemeToggle variant="icon" className="rounded-lg" />
+          {renderScopedThemeToggle()}
         </header>
 
         <main className="relative z-10 flex flex-1 items-center justify-center px-4 pb-16 pt-4">
@@ -293,14 +362,17 @@ export function PublicStatusView({ slug }: { slug: string }) {
 
   if (error || !data) {
     return (
-      <div className="min-h-dvh bg-shell flex flex-col">
+      <div
+        className={cn("min-h-dvh bg-shell flex flex-col", scopeThemeClass)}
+        style={scopeThemeStyle}
+      >
         <header className="border-b border-border bg-surface/85 backdrop-blur-md">
           <div className="mx-auto flex w-full max-w-[880px] items-center justify-between px-5 py-4">
             <div className="flex items-center gap-2.5 text-[15px] font-semibold tracking-[-0.02em] text-ink">
               <BrandMark size={22} />
               <span>Upzo Status</span>
             </div>
-            <ThemeToggle variant="icon" className="rounded-lg" />
+            {renderScopedThemeToggle()}
           </div>
         </header>
         <main className="mx-auto w-full max-w-[880px] flex-1 px-5 py-12">
@@ -344,8 +416,11 @@ export function PublicStatusView({ slug }: { slug: string }) {
 
   return (
     <div
-      className="relative min-h-dvh bg-shell flex flex-col"
-      style={accentStyle}
+      className={cn(
+        "relative min-h-dvh bg-shell flex flex-col",
+        scopeThemeClass,
+      )}
+      style={{ ...scopeThemeStyle, ...accentStyle }}
     >
       <div
         aria-hidden="true"
@@ -390,7 +465,7 @@ export function PublicStatusView({ slug }: { slug: string }) {
               <Bell className="h-3.5 w-3.5" strokeWidth={1.6} />
               Subscribe
             </Button>
-            <ThemeToggle variant="icon" className="rounded-lg" />
+            {renderScopedThemeToggle()}
           </div>
         </div>
       </header>

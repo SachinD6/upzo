@@ -21,6 +21,8 @@ const (
 	natsFetchBatch       = 64
 	natsResultFetchBatch = 1000
 	natsMaxAckPending    = 4096
+	natsHandlerTimeout   = 2 * time.Minute
+	natsAckWait          = 5 * time.Minute
 )
 
 // NATSQueue implements Queue on top of NATS JetStream with durable pull
@@ -182,7 +184,7 @@ func (q *NATSQueue) subscribeRaw(ctx context.Context, subject, suffix string, ha
 		Durable:       durable,
 		FilterSubject: subject,
 		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       2 * time.Minute,
+		AckWait:       natsAckWait,
 		MaxDeliver:    5,
 		MaxAckPending: natsMaxAckPending,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
@@ -223,7 +225,7 @@ func (q *NATSQueue) subscribeRaw(ctx context.Context, subject, suffix string, ha
 			wg.Add(1)
 			go func(m jetstream.Msg) {
 				defer wg.Done()
-				hctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				hctx, cancel := context.WithTimeout(ctx, natsHandlerTimeout)
 				defer cancel()
 				if herr := handler(hctx, m.Data()); herr != nil {
 					if ctx.Err() != nil || q.isClosed() {

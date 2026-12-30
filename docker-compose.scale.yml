@@ -11,9 +11,11 @@ x-common-env: &common_env
   COOKIE_SECURE: ${COOKIE_SECURE:-false}
   UPZO_ALLOW_PRIVATE_SUBSCRIBERS: ${UPZO_ALLOW_PRIVATE_SUBSCRIBERS:-false}
   SEED_DEMO: "false"
-  # Per-service pool caps: 7 Go services at 24 max stays under the
-  # Postgres max_connections=200 budget below.
-  DB_MAX_CONNS: ${DB_MAX_CONNS:-24}
+  # Per-service pool caps: 8 Go services (api, scheduler-1, scheduler-2,
+  # probe-us-east, probe-eu-central, probe-ap-south, writer, alerter) at 20 max
+  # each = 160, plus api's separate listenEvents connection = 161, leaving
+  # headroom under Postgres max_connections=200 (197 usable).
+  DB_MAX_CONNS: ${DB_MAX_CONNS:-20}
   DB_MIN_CONNS: ${DB_MIN_CONNS:-2}
   WRITER_EVAL_CONCURRENCY: ${WRITER_EVAL_CONCURRENCY:-16}
 
@@ -51,7 +53,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
-    stop_grace_period: 20s
+    stop_grace_period: 30s
     # Check Now runs ping probes on the API node.
     cap_add:
       - NET_RAW
@@ -72,6 +74,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,6 +92,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
@@ -106,6 +110,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 30s
     cap_add:
       - NET_RAW
     depends_on:
@@ -125,6 +130,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 30s
     cap_add:
       - NET_RAW
     depends_on:
@@ -144,6 +150,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 30s
     cap_add:
       - NET_RAW
     depends_on:
@@ -163,7 +170,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
-    stop_grace_period: 20s
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
@@ -181,6 +188,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy

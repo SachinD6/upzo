@@ -528,3 +528,53 @@ func TestWorkerGracefulShutdownNoLeak(t *testing.T) {
 		t.Fatalf("possible goroutine leak: before=%d after=%d", baseGoroutines, after)
 	}
 }
+
+func TestHTTPProbeCrossOriginRedirectStripsSensitiveHeaders(t *testing.T) {
+	var (
+		gotAuth   string
+		gotCookie string
+		gotAPIKey string
+		gotCustom string
+	)
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		gotAPIKey = r.Header.Get("X-API-Key")
+		gotCustom = r.Header.Get("X-Custom-Token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	defer originSrv.Close()
+
+	res := NewRunner().Execute(context.Background(), model.CheckTask{
+		Type:            model.MonitorHTTP,
+		Target:          originSrv.URL,
+		TimeoutMs:       2000,
+		FollowRedirects: true,
+		Headers: map[string]string{
+			"Authorization":  "Bearer secret",
+			"Cookie":         "session=secret",
+			"X-API-Key":      "key-secret",
+			"X-Custom-Token": "custom-secret",
+		},
+	})
+	if !res.Ok {
+		t.Fatalf("expected ok, got %q", res.ErrorMessage)
+	}
+	if gotAuth != "" || gotCookie != "" || gotAPIKey != "" || gotCustom != "" {
+		t.Fatalf("expected sensitive/custom headers stripped on cross-origin redirect, got auth=%q cookie=%q apikey=%q custom=%q",
+			gotAuth, gotCookie, gotAPIKey, gotCustom)
+	}
+}
+
+func TestTaskHostTrimsTrailingDot(t *testing.T) {
+	a := taskHost(model.CheckTask{Type: model.MonitorHTTP, Target: "https://Example.COM.:443/health"})
+	b := taskHost(model.CheckTask{Type: model.MonitorHTTP, Target: "https://example.com/status"})
+	if a != "example.com" || b != "example.com" {
+		t.Fatalf("expected both hosts normalized to example.com, got %q and %q", a, b)
+	}
+}

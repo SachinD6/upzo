@@ -252,20 +252,41 @@ func MaintenanceWindowActive(startsAt, endsAt time.Time, recurrence string, now 
 	if !endsAt.After(startsAt) || now.Before(startsAt) {
 		return false
 	}
-	duration := endsAt.Sub(startsAt)
-	var period time.Duration
+	var periodSec int64
 	switch recurrence {
 	case "daily":
-		period = 24 * time.Hour
+		periodSec = 24 * 3600
 	case "weekly":
-		period = 7 * 24 * time.Hour
+		periodSec = 7 * 24 * 3600
 	default:
 		return now.Before(endsAt)
 	}
-	if duration >= period {
+
+	// Compute duration and elapsed offset via Unix seconds + nanoseconds so
+	// windows started more than ~292 years ago cannot clamp time.Duration.
+	durSec, durNano := diffUnix(endsAt, startsAt)
+	if durSec >= periodSec {
 		return true
 	}
-	return now.Sub(startsAt)%period < duration
+	elSec, elNano := diffUnix(now, startsAt)
+	remSec := elSec % periodSec
+	if remSec < 0 {
+		remSec += periodSec
+	}
+	if remSec != durSec {
+		return remSec < durSec
+	}
+	return elNano < durNano
+}
+
+func diffUnix(a, b time.Time) (sec int64, nsec int64) {
+	sec = a.Unix() - b.Unix()
+	nsec = int64(a.Nanosecond() - b.Nanosecond())
+	if nsec < 0 {
+		sec--
+		nsec += 1e9
+	}
+	return sec, nsec
 }
 
 // ValidMaintenanceRecurrence reports whether recurrence is ”, daily, or weekly.

@@ -129,6 +129,15 @@ export default function MonitorDetailPage() {
 
   useStreamListener((evt) => {
     if (evt.type === "check_result" || evt.type === "monitor_status") {
+      const data = evt.data as
+        | { monitor_id?: string; id?: string }
+        | null
+        | undefined;
+      const evtMonitorId =
+        evt.type === "check_result"
+          ? data?.monitor_id
+          : (data?.id ?? data?.monitor_id);
+      if (evtMonitorId && evtMonitorId !== id) return;
       loadDetail(true);
     }
   });
@@ -157,9 +166,7 @@ export default function MonitorDetailPage() {
   const p95Latency = useMemo(() => {
     const rollups = detail?.rollups ?? [];
     if (!rollups.length) return null;
-    return (
-      rollups.reduce((sum, r) => sum + r.p95_latency_ms, 0) / rollups.length
-    );
+    return Math.max(...rollups.map((r) => r.p95_latency_ms));
   }, [detail?.rollups]);
 
   const maxRegionLatency = useMemo(() => {
@@ -504,7 +511,7 @@ export default function MonitorDetailPage() {
           value={formatLatency(avgLatency)}
           hint={
             p95Latency !== null
-              ? `p95 average: ${formatLatency(p95Latency)}`
+              ? `Peak p95: ${formatLatency(p95Latency)}`
               : `Latest: ${formatLatency(monitor.last_latency_ms)}`
           }
           icon={<Gauge className="h-3.5 w-3.5" strokeWidth={1.6} />}

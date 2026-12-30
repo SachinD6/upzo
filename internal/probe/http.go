@@ -11,12 +11,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/SachinD6/upzo/internal/model"
 )
+
+type redirectCustomHeadersKey struct{}
 
 type failureMeta struct {
 	Error       string     `json:"error,omitempty"`
@@ -45,11 +48,49 @@ func noRedirectPolicy(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func followRedirectPolicy(_ *http.Request, via []*http.Request) error {
+func followRedirectPolicy(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
+	if len(via) == 0 {
+		return nil
+	}
+	if !sameOrigin(via[0].URL, req.URL) || !sameOrigin(via[len(via)-1].URL, req.URL) {
+		for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key"} {
+			req.Header.Del(h)
+		}
+		if custom, ok := req.Context().Value(redirectCustomHeadersKey{}).([]string); ok {
+			for _, h := range custom {
+				req.Header.Del(h)
+			}
+		}
+	}
 	return nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(originHostPort(a), originHostPort(b))
+}
+
+func originHostPort(u *url.URL) string {
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port != "" {
+		return net.JoinHostPort(strings.ToLower(host), port)
+	}
+	return strings.ToLower(host)
 }
 
 func (p *transportPool) get(verifyTLS bool) *http.Transport {
@@ -181,6 +222,13 @@ func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.C
 		},
 	}
 	tracedCtx := httptrace.WithClientTrace(reqCtx, trace)
+	if len(task.Headers) > 0 {
+		customHeaders := make([]string, 0, len(task.Headers))
+		for k := range task.Headers {
+			customHeaders = append(customHeaders, k)
+		}
+		tracedCtx = context.WithValue(tracedCtx, redirectCustomHeadersKey{}, customHeaders)
+	}
 
 	method := task.Method
 	if method == "" {

@@ -20,9 +20,11 @@ type importError struct {
 	Error string `json:"error"`
 }
 
+const maxImportMonitors = 200
+
 func (s *Server) handleImportMonitors(w http.ResponseWriter, r *http.Request) {
 	role := currentUser(r).Role
-	if role != "" && role != "admin" && role != "member" {
+	if role != "admin" && role != "member" {
 		writeError(w, http.StatusForbidden, "admin or member role required")
 		return
 	}
@@ -35,6 +37,10 @@ func (s *Server) handleImportMonitors(w http.ResponseWriter, r *http.Request) {
 	monitors, err := parseImportMonitors(r.Header.Get("Content-Type"), r.URL.Query().Get("format"), raw)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(monitors) > maxImportMonitors {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("too many monitors in one import (max %d)", maxImportMonitors))
 		return
 	}
 
@@ -146,26 +152,27 @@ func monitorFromYAMLSpec(ms yamlconfig.MonitorSpec) model.Monitor {
 		verify = *ms.VerifyTLS
 	}
 	return model.Monitor{
-		Slug:              ms.Slug,
-		Name:              ms.Name,
-		Type:              ms.Type,
-		Target:            ms.Target,
-		Method:            ms.Method,
-		Headers:           ms.Headers,
-		Body:              ms.Body,
-		IntervalSeconds:   ms.IntervalSeconds,
-		TimeoutMs:         ms.TimeoutMs,
-		Assertions:        ms.Assertions,
-		Regions:           ms.Regions,
-		QuorumThreshold:   ms.QuorumThreshold,
-		FailureThreshold:  ms.FailureThreshold,
-		RecoveryThreshold: ms.RecoveryThreshold,
-		FollowRedirects:   follow,
-		VerifyTLS:         verify,
-		DNSRecordType:     ms.DNSRecordType,
-		DNSExpected:       ms.DNSExpected,
-		TLSWarnDays:       ms.TLSWarnDays,
-		Tags:              ms.Tags,
-		Paused:            ms.Paused,
+		Slug:                  ms.Slug,
+		Name:                  ms.Name,
+		Type:                  ms.Type,
+		Target:                ms.Target,
+		Method:                ms.Method,
+		Headers:               ms.Headers,
+		Body:                  ms.Body,
+		IntervalSeconds:       ms.IntervalSeconds,
+		TimeoutMs:             ms.TimeoutMs,
+		Assertions:            ms.Assertions,
+		Regions:               ms.Regions,
+		QuorumThreshold:       ms.QuorumThreshold,
+		FailureThreshold:      ms.FailureThreshold,
+		RecoveryThreshold:     ms.RecoveryThreshold,
+		FollowRedirects:       follow,
+		VerifyTLS:             verify,
+		DNSRecordType:         ms.DNSRecordType,
+		DNSExpected:           ms.DNSExpected,
+		TLSWarnDays:           ms.TLSWarnDays,
+		HeartbeatGraceSeconds: ms.HeartbeatGraceSeconds,
+		Tags:                  ms.Tags,
+		Paused:                ms.Paused,
 	}
 }

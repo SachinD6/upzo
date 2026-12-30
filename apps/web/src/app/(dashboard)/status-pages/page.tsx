@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   ArrowUpRight,
   Globe,
@@ -28,7 +29,8 @@ import { useAuth } from "@/components/providers";
 import { canMutate } from "@/lib/roles";
 import type { StatusPage } from "@/lib/types";
 
-export default function StatusPagesAdminPage() {
+function StatusPagesAdminPageContent() {
+  const searchParams = useSearchParams();
   const toast = useToast();
   const { user } = useAuth();
   const writable = canMutate(user?.role);
@@ -40,6 +42,13 @@ export default function StatusPagesAdminPage() {
   const [editing, setEditing] = useState<StatusPage | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<StatusPage | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (writable && searchParams.get("new") === "1") {
+      setEditing(null);
+      setDrawerOpen(true);
+    }
+  }, [searchParams, writable]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -341,5 +350,30 @@ export default function StatusPagesAdminPage() {
         loading={deleting}
       />
     </div>
+  );
+}
+
+export default function StatusPagesAdminPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {Array.from({ length: 2 }).map((_, idx) => (
+            <Surface key={idx} padding="lg" className="space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Skeleton className="h-3.5 w-3.5 rounded-full" />
+                  <Skeleton className="h-5 w-40" />
+                </div>
+                <Skeleton className="h-5 w-20 rounded-full" />
+              </div>
+              <Skeleton className="h-4 w-3/4" />
+            </Surface>
+          ))}
+        </div>
+      }
+    >
+      <StatusPagesAdminPageContent />
+    </Suspense>
   );
 }

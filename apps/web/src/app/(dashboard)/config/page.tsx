@@ -248,6 +248,7 @@ export default function ConfigPage() {
         <textarea
           value={yaml}
           onChange={(e) => setYaml(e.target.value)}
+          readOnly={!writable}
           spellCheck={false}
           aria-label="YAML configuration editor"
           placeholder={

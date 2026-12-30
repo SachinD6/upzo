@@ -197,30 +197,48 @@ export default function OverviewPage() {
   const matrixSegments = useMemo(() => {
     const total = 28;
     const mCount = overview?.total_monitors ?? 0;
+    const up = overview?.up_count ?? 0;
     const down = overview?.down_count ?? 0;
     const degraded = overview?.degraded_count ?? 0;
+    const maintenance = overview?.maintenance_count ?? 0;
     const paused = overview?.paused_count ?? 0;
 
     if (mCount === 0) {
       return Array.from({ length: total }, () => "empty" as const);
     }
-    const downSlots = Math.min(total, Math.round((down / mCount) * total));
-    const degSlots = Math.min(
-      total - downSlots,
-      Math.round((degraded / mCount) * total),
+
+    const allocate = (count: number, minOne: boolean, remaining: number) => {
+      if (count <= 0 || remaining <= 0) return 0;
+      const raw = Math.round((count / mCount) * total);
+      return Math.min(remaining, Math.max(minOne ? 1 : 0, raw));
+    };
+
+    let remaining = total;
+    const downSlots = allocate(down, true, remaining);
+    remaining -= downSlots;
+    const degSlots = allocate(degraded, true, remaining);
+    remaining -= degSlots;
+    const maintSlots = allocate(maintenance, false, remaining);
+    remaining -= maintSlots;
+    const pausedSlots = allocate(paused, false, remaining);
+    remaining -= pausedSlots;
+    const upSlots = Math.min(
+      remaining,
+      Math.round((up / mCount) * total),
     );
-    const pausedSlots = Math.min(
-      total - downSlots - degSlots,
-      Math.round((paused / mCount) * total),
-    );
-    const upSlots = Math.max(0, total - downSlots - degSlots - pausedSlots);
+    remaining -= upSlots;
+    const unknownSlots = Math.max(0, remaining);
 
     return [
       ...Array.from({ length: upSlots }, () => "up" as const),
       ...Array.from({ length: degSlots }, () => "degraded" as const),
       ...Array.from({ length: downSlots }, () => "down" as const),
-      ...Array.from({ length: pausedSlots }, () => "empty" as const),
-    ];
+      ...Array.from({ length: maintSlots }, () => "maintenance" as const),
+      ...Array.from(
+        { length: pausedSlots + unknownSlots },
+        () => "empty" as const,
+      ),
+    ].slice(0, total);
   }, [overview]);
 
   const statusTone =
@@ -251,7 +269,7 @@ export default function OverviewPage() {
     {
       id: "incidents",
       label: "Incidents",
-      count: activeIncidents.length || undefined,
+      count: overview?.active_incidents || undefined,
       countVariant: "down",
     },
   ];
@@ -397,6 +415,8 @@ export default function OverviewPage() {
                   seg === "up" && "bg-[var(--status-up)] opacity-85",
                   seg === "degraded" && "bg-[var(--status-degraded)] opacity-90",
                   seg === "down" && "bg-[var(--status-down)] opacity-90",
+                  seg === "maintenance" &&
+                    "bg-[var(--status-maintenance)] opacity-85",
                   seg === "empty" && "bg-subtle border border-border/80",
                 )}
               />

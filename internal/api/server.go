@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,7 +149,6 @@ func (s *Server) buildRouter() chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(s.requestLogger)
 	r.Use(compressUnlessSSE())
@@ -354,11 +354,83 @@ func (l *ipLimiter) evictStalestLocked() {
 	}
 }
 
-func (l *ipLimiter) allow(r *http.Request) bool {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(ip); err == nil {
-		ip = host
+var trustedProxyCIDRs = loadTrustedProxyCIDRs()
+
+func loadTrustedProxyCIDRs() []*net.IPNet {
+	raw := strings.TrimSpace(os.Getenv("UPZO_TRUSTED_PROXIES"))
+	if raw == "" {
+		return nil
 	}
+	var out []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if !strings.Contains(part, "/") {
+			if ip := net.ParseIP(part); ip != nil {
+				bits := 128
+				if ip.To4() != nil {
+					bits = 32
+				}
+				part = fmt.Sprintf("%s/%d", ip.String(), bits)
+			}
+		}
+		if _, ipNet, err := net.ParseCIDR(part); err == nil {
+			out = append(out, ipNet)
+		}
+	}
+	return out
+}
+
+func isTrustedProxy(ipStr string, cidrs []*net.IPNet) bool {
+	if len(cidrs) == 0 {
+		return false
+	}
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
+	}
+	for _, n := range cidrs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP returns r.RemoteAddr's host, consulting X-Forwarded-For right-to-left
+// ONLY when the immediate peer is inside UPZO_TRUSTED_PROXIES.
+func clientIP(r *http.Request) string {
+	remote := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	if !isTrustedProxy(remote, trustedProxyCIDRs) {
+		return remote
+	}
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return remote
+	}
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		ip := strings.TrimSpace(parts[i])
+		if ip == "" {
+			continue
+		}
+		if !isTrustedProxy(ip, trustedProxyCIDRs) {
+			return ip
+		}
+	}
+	return remote
+}
+
+func (l *ipLimiter) allow(r *http.Request) bool {
+	return l.allowKey(clientIP(r))
+}
+
+func (l *ipLimiter) allowKey(ip string) bool {
 	nowFn := l.nowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -409,8 +481,8 @@ var (
 )
 
 // compressUnlessSSE applies gzip compression everywhere except the SSE
-// stream, which must never be buffered or compressed or events stop
-// flushing immediately.
+// stream (which must flush immediately), HEAD/204/304 responses (which must
+// not carry a gzip trailer per RFC 9110), and weakens strong ETags when gzipped.
 func compressUnlessSSE() func(http.Handler) http.Handler {
 	compress := middleware.Compress(5,
 		"application/json",
@@ -428,15 +500,46 @@ func compressUnlessSSE() func(http.Handler) http.Handler {
 		"application/yaml",
 	)
 	return func(next http.Handler) http.Handler {
-		compressed := compress(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v1/events" || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			if r.Method == http.MethodHead ||
+				r.URL.Path == "/api/v1/events" ||
+				strings.Contains(r.Header.Get("Accept"), "text/event-stream") ||
+				r.Header.Get("If-None-Match") != "" {
 				next.ServeHTTP(w, r)
 				return
 			}
-			compressed.ServeHTTP(w, r)
+			ww := &weakETagResponseWriter{ResponseWriter: w}
+			compress(next).ServeHTTP(ww, r)
 		})
 	}
+}
+
+type weakETagResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *weakETagResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if w.Header().Get("Content-Encoding") == "gzip" {
+			if etag := w.Header().Get("ETag"); etag != "" && !strings.HasPrefix(etag, "W/") {
+				w.Header().Set("ETag", "W/"+etag)
+			}
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *weakETagResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *weakETagResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (s *Server) requestLogger(next http.Handler) http.Handler {
@@ -466,30 +569,45 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 // Auth Middleware & Helpers
 // ---------------------------------------------------------------------------
 
-func (s *Server) authenticate(r *http.Request) (model.User, bool) {
+const authMethodContextKey contextKey = "upzo_auth_method"
+
+func (s *Server) authenticateWithMethod(r *http.Request) (model.User, string, bool) {
 	if tok, ok := auth.ExtractBearerToken(r); ok {
 		u, err := s.store.VerifyAPIKey(r.Context(), auth.HashToken(tok))
 		if err == nil {
-			return u, true
+			return u, "api_key", true
 		}
 	}
 	if tok, ok := auth.ExtractSessionToken(r); ok {
 		u, err := s.store.GetUserBySessionHash(r.Context(), auth.HashToken(tok))
 		if err == nil {
-			return u, true
+			return u, "session", true
 		}
 	}
-	return model.User{}, false
+	return model.User{}, "", false
+}
+
+func (s *Server) authenticate(r *http.Request) (model.User, bool) {
+	u, _, ok := s.authenticateWithMethod(r)
+	return u, ok
+}
+
+func currentAuthMethod(r *http.Request) string {
+	if m, ok := r.Context().Value(authMethodContextKey).(string); ok {
+		return m
+	}
+	return ""
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, ok := s.authenticate(r)
+		u, method, ok := s.authenticateWithMethod(r)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
 		ctx := context.WithValue(r.Context(), userContextKey, u)
+		ctx = context.WithValue(ctx, authMethodContextKey, method)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -895,13 +1013,57 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
+	if currentAuthMethod(r) == "api_key" {
+		writeError(w, http.StatusForbidden, "2FA cannot be managed with an API key")
+		return
+	}
 	u := currentUser(r)
+	if !authLimiter.allowKey("totp-user:" + u.ID.String()) {
+		writeError(w, http.StatusTooManyRequests, "too many 2FA requests, please wait")
+		return
+	}
+	full, err := s.store.GetUserAuthByID(r.Context(), u.ID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if full.TOTPEnabled {
+		var body struct {
+			Password string `json:"password"`
+			Code     string `json:"code"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+		}
+		pwOK, _ := auth.VerifyPassword(body.Password, full.PasswordHash)
+		curSecret, decErr := auth.DecryptTOTPSecret(full.TOTPSecret)
+		step, codeOK := int64(0), false
+		if decErr == nil {
+			step, codeOK = auth.VerifyTOTPStep(curSecret, body.Code, time.Now().UTC())
+		}
+		if !pwOK || !codeOK {
+			writeError(w, http.StatusUnauthorized, "password and current 2FA code required to replace 2FA")
+			return
+		}
+		if consumed, err := s.store.ConsumeTOTPStep(r.Context(), u.ID, step); err != nil {
+			writeStoreError(w, err)
+			return
+		} else if !consumed {
+			writeError(w, http.StatusUnauthorized, "code already used, wait for the next code")
+			return
+		}
+	}
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to generate totp secret")
 		return
 	}
-	if err := s.store.SetTOTPPendingSecret(r.Context(), u.ID, secret); err != nil {
+	stored, err := auth.EncryptTOTPSecret(secret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encrypt totp secret")
+		return
+	}
+	if err := s.store.SetTOTPPendingSecret(r.Context(), u.ID, stored); err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -912,6 +1074,14 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
+	if currentAuthMethod(r) == "api_key" {
+		writeError(w, http.StatusForbidden, "2FA cannot be managed with an API key")
+		return
+	}
+	if !authLimiter.allow(r) || !authLimiter.allowKey("totp-user:"+currentUser(r).ID.String()) {
+		writeError(w, http.StatusTooManyRequests, "too many verification attempts, please wait")
+		return
+	}
 	var body struct {
 		Code string `json:"code"`
 	}
@@ -928,11 +1098,17 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "2FA setup has not been started")
 		return
 	}
-	if !auth.VerifyTOTP(u.TOTPPendingSecret, body.Code, time.Now().UTC()) {
+	secret, err := auth.DecryptTOTPSecret(u.TOTPPendingSecret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read pending totp secret")
+		return
+	}
+	step, ok := auth.VerifyTOTPStep(secret, body.Code, time.Now().UTC())
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "invalid code")
 		return
 	}
-	if err := s.store.EnableTOTP(r.Context(), u.ID); err != nil {
+	if err := s.store.EnableTOTP(r.Context(), u.ID, step); err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -940,8 +1116,17 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
+	if currentAuthMethod(r) == "api_key" {
+		writeError(w, http.StatusForbidden, "2FA cannot be managed with an API key")
+		return
+	}
+	if !authLimiter.allow(r) || !authLimiter.allowKey("totp-user:"+currentUser(r).ID.String()) {
+		writeError(w, http.StatusTooManyRequests, "too many verification attempts, please wait")
+		return
+	}
 	var body struct {
-		Code string `json:"code"`
+		Code     string `json:"code"`
+		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -952,9 +1137,32 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if u.TOTPEnabled && !auth.VerifyTOTP(u.TOTPSecret, body.Code, time.Now().UTC()) {
-		writeError(w, http.StatusUnauthorized, "invalid code")
-		return
+	if u.TOTPEnabled {
+		if body.Password != "" {
+			if ok, _ := auth.VerifyPassword(body.Password, u.PasswordHash); !ok {
+				writeError(w, http.StatusUnauthorized, "invalid password")
+				return
+			}
+		}
+		secret, err := auth.DecryptTOTPSecret(u.TOTPSecret)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to read totp secret")
+			return
+		}
+		step, ok := auth.VerifyTOTPStep(secret, body.Code, time.Now().UTC())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "invalid code")
+			return
+		}
+		consumed, err := s.store.ConsumeTOTPStep(r.Context(), u.ID, step)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if !consumed {
+			writeError(w, http.StatusUnauthorized, "code already used, wait for the next code")
+			return
+		}
 	}
 	if err := s.store.DisableTOTP(r.Context(), u.ID); err != nil {
 		writeStoreError(w, err)
@@ -976,20 +1184,37 @@ func (s *Server) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(body.PendingToken) == "" {
+	token := strings.TrimSpace(body.PendingToken)
+	if token == "" {
 		writeError(w, http.StatusUnauthorized, "invalid or expired token")
 		return
 	}
-	u, err := s.store.GetPendingLoginUser(r.Context(), auth.HashToken(strings.TrimSpace(body.PendingToken)))
+	tokenHash := auth.HashToken(token)
+	u, err := s.store.GetPendingLoginUser(r.Context(), tokenHash)
 	if err != nil || !u.TOTPEnabled || u.TOTPSecret == "" {
 		writeError(w, http.StatusUnauthorized, "invalid or expired token")
 		return
 	}
-	if !auth.VerifyTOTP(u.TOTPSecret, body.Code, time.Now().UTC()) {
+	secret, err := auth.DecryptTOTPSecret(u.TOTPSecret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read totp secret")
+		return
+	}
+	step, ok := auth.VerifyTOTPStep(secret, body.Code, time.Now().UTC())
+	if !ok {
+		_ = s.store.RecordFailedPendingLogin(r.Context(), tokenHash, 5)
 		writeError(w, http.StatusUnauthorized, "invalid code")
 		return
 	}
-	_ = s.store.DeletePendingLoginsForUser(r.Context(), u.ID)
+	consumed, err := s.store.ConsumePendingLogin(r.Context(), tokenHash, u.ID, step)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !consumed {
+		writeError(w, http.StatusUnauthorized, "invalid, expired, or replayed code")
+		return
+	}
 	if err := s.issueSession(r.Context(), w, u.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create session")
 		return
@@ -1065,10 +1290,24 @@ func (s *Server) handleUpdateMonitor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var input model.Monitor
-	if err := decodeJSON(r, &input); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read body")
 		return
+	}
+	var input model.Monitor
+	if err := json.Unmarshal(raw, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	var probe struct {
+		Paused *bool `json:"paused"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	if probe.Paused == nil {
+		if existing, err := s.store.GetMonitor(r.Context(), id); err == nil {
+			input.Paused = existing.Paused
+		}
 	}
 	updated, err := s.store.UpdateMonitor(r.Context(), id, input)
 	if err != nil {
@@ -1831,16 +2070,36 @@ func (s *Server) handlePublicBadge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=30")
-	w.Header().Set("ETag", etag)
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
 	w.Header().Set("X-Upzo-Cache", string(state))
-	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" && match == etag {
+	if etag != "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(svg)
+}
+
+// etagMatches implements RFC 9110 weak comparison for If-None-Match lists.
+func etagMatches(header, etag string) bool {
+	if header == "" || etag == "" {
+		return false
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, candidate := range strings.Split(header, ",") {
+		c := strings.TrimSpace(candidate)
+		if c == "*" {
+			return true
+		}
+		if strings.TrimPrefix(c, "W/") == target {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

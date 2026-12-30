@@ -1,13 +1,20 @@
 package auth
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -17,6 +24,8 @@ const (
 	totpDigits    = 6
 	totpSecretLen = 20
 	TOTPIssuer    = "Upzo"
+	totpEncPrefix = "enc:v1:"
+	totpEncEnvVar = "UPZO_TOTP_ENCRYPTION_KEY"
 
 	// PendingLoginTTL bounds how long a password-verified login may wait for its second factor.
 	PendingLoginTTL = 10 * time.Minute
@@ -55,13 +64,20 @@ func TOTPCode(secret string, t time.Time) (string, error) {
 
 // VerifyTOTP reports whether code matches secret at t, allowing one period of clock drift either way.
 func VerifyTOTP(secret, code string, t time.Time) bool {
+	_, ok := VerifyTOTPStep(secret, code, t)
+	return ok
+}
+
+// VerifyTOTPStep checks code against secret at t (allowing +/-1 step of drift)
+// and returns the matched time-step counter so callers can prevent replays.
+func VerifyTOTPStep(secret, code string, t time.Time) (int64, bool) {
 	key, err := decodeTOTPSecret(secret)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	code = strings.NewReplacer(" ", "", "-", "").Replace(strings.TrimSpace(code))
 	if len(code) != totpDigits {
-		return false
+		return 0, false
 	}
 	counter := t.Unix() / totpPeriod
 	for _, c := range []int64{counter - 1, counter, counter + 1} {
@@ -69,10 +85,79 @@ func VerifyTOTP(secret, code string, t time.Time) bool {
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(hotpCode(key, uint64(c))), []byte(code)) == 1 {
-			return true
+			return c, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+func totpEncKey() ([]byte, bool) {
+	raw := strings.TrimSpace(os.Getenv(totpEncEnvVar))
+	if raw == "" {
+		return nil, false
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return sum[:], true
+}
+
+// EncryptTOTPSecret encrypts a TOTP secret with AES-256-GCM when
+// UPZO_TOTP_ENCRYPTION_KEY is configured. Without the key it returns plaintext
+// so existing self-hosted instances continue working seamlessly.
+func EncryptTOTPSecret(secret string) (string, error) {
+	if secret == "" || strings.HasPrefix(secret, totpEncPrefix) {
+		return secret, nil
+	}
+	key, ok := totpEncKey()
+	if !ok {
+		return secret, nil
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(secret), nil)
+	return totpEncPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// DecryptTOTPSecret reverses EncryptTOTPSecret. Unprefixed values are returned
+// as-is for backwards compatibility with rows written before encryption was enabled.
+func DecryptTOTPSecret(stored string) (string, error) {
+	if !strings.HasPrefix(stored, totpEncPrefix) {
+		return stored, nil
+	}
+	key, ok := totpEncKey()
+	if !ok {
+		return "", fmt.Errorf("%s is required to decrypt stored TOTP secret", totpEncEnvVar)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, totpEncPrefix))
+	if err != nil {
+		return "", fmt.Errorf("decode encrypted totp secret: %w", err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ns := gcm.NonceSize()
+	if len(data) < ns {
+		return "", fmt.Errorf("encrypted totp secret too short")
+	}
+	plain, err := gcm.Open(nil, data[:ns], data[ns:], nil)
+	if err != nil {
+		return "", fmt.Errorf("decrypt totp secret: %w", err)
+	}
+	return string(plain), nil
 }
 
 func hotpCode(key []byte, counter uint64) string {

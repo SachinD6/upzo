@@ -1,6 +1,7 @@
 package consensus
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -334,5 +335,50 @@ func TestMonitorLockStripeDistribution(t *testing.T) {
 	}
 	if len(seen) < monitorLockStripes/2 {
 		t.Fatalf("poor lock stripe distribution: only %d/%d stripes hit", len(seen), monitorLockStripes)
+	}
+}
+
+func TestShouldSendExpiryAlert(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	soon := now.Add(5 * 24 * time.Hour)
+	expired := now.Add(-2 * time.Hour)
+	far := now.Add(60 * 24 * time.Hour)
+
+	domainMon := monitorRecord{typ: string(model.MonitorDomain), tlsWarnDays: 14}
+	tlsMon := monitorRecord{typ: string(model.MonitorTLS), tlsWarnDays: 14}
+
+	if !shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &soon}, model.StatusDown, now) {
+		t.Fatal("expected domain_expiring to fire for expiring (not yet expired) domain even when StatusDown")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &expired}, model.StatusDown, now) {
+		t.Fatal("did not expect domain_expiring for already-expired domain in StatusDown")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &far}, model.StatusUp, now) {
+		t.Fatal("did not expect domain_expiring outside warn window")
+	}
+	if shouldSendExpiryAlert(tlsMon, model.CheckResult{TLSExpiry: &soon}, model.StatusDown, now) {
+		t.Fatal("did not expect tls_expiring when TLS monitor is StatusDown")
+	}
+	if !shouldSendExpiryAlert(tlsMon, model.CheckResult{TLSExpiry: &soon}, model.StatusDegraded, now) {
+		t.Fatal("expected tls_expiring when TLS monitor is StatusDegraded")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &soon}, model.StatusMaintenance, now) {
+		t.Fatal("did not expect expiry alert during maintenance")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &soon}, model.StatusPaused, now) {
+		t.Fatal("did not expect expiry alert while paused")
+	}
+}
+
+func TestEngineSetContextAndShutdown(t *testing.T) {
+	eng := NewEngine(nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng.SetContext(ctx)
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
+	defer shutdownCancel()
+	if err := eng.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("unexpected Shutdown error: %v", err)
 	}
 }

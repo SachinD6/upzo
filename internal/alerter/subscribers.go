@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -46,6 +45,15 @@ func allowPrivateSubscribers() bool {
 	}
 }
 
+func allowPrivateWebhooks() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("UPZO_ALLOW_PRIVATE_WEBHOOKS"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func isPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -67,8 +75,7 @@ func isPublicIP(ip net.IP) bool {
 	return true
 }
 
-func safeWebhookClient() *http.Client {
-	allowPrivate := allowPrivateSubscribers()
+func safeHTTPClient(allowPrivate bool, timeout time.Duration, errLabel string) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -78,27 +85,35 @@ func safeWebhookClient() *http.Client {
 			}
 			host, _, err := net.SplitHostPort(address)
 			if err != nil {
-				return fmt.Errorf("subscriber webhook: invalid address %q", address)
+				return fmt.Errorf("%s: invalid address %q", errLabel, address)
 			}
 			if !isPublicIP(net.ParseIP(host)) {
-				return errors.New("subscriber webhook target resolves to a non-public address")
+				return fmt.Errorf("%s target resolves to a non-public address", errLabel)
 			}
 			return nil
 		},
 	}
 	return &http.Client{
-		Timeout: 12 * time.Second,
+		Timeout: timeout,
 		Transport: &http.Transport{
 			Proxy:                 nil,
 			DialContext:           dialer.DialContext,
 			TLSHandshakeTimeout:   8 * time.Second,
-			ResponseHeaderTimeout: 8 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
 			IdleConnTimeout:       30 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func safeWebhookClient() *http.Client {
+	return safeHTTPClient(allowPrivateSubscribers(), 12*time.Second, "subscriber webhook")
+}
+
+func safeAlertHTTPClient() *http.Client {
+	return safeHTTPClient(allowPrivateWebhooks(), 20*time.Second, "alert channel")
 }
 
 func postSubscriberWebhook(ctx context.Context, target string, payload any, event string) error {

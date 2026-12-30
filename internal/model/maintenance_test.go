@@ -30,4 +30,24 @@ func TestMaintenanceWindowActiveRecurrence(t *testing.T) {
 	if MaintenanceWindowActive(start, end, "daily", start.Add(-time.Minute)) {
 		t.Fatal("window should be inactive before starts_at")
 	}
+
+	// Starts more than 292 years ago (exceeds time.Duration max ~292y).
+	oldStart := time.Date(1600, 1, 1, 2, 0, 0, 0, time.UTC)
+	oldEnd := oldStart.Add(2 * time.Hour)
+	nowActive := time.Date(2026, 6, 15, 3, 0, 0, 0, time.UTC)
+	nowInactive := time.Date(2026, 6, 15, 5, 0, 0, 0, time.UTC)
+	if !MaintenanceWindowActive(oldStart, oldEnd, "daily", nowActive) {
+		t.Fatal("ancient daily window should still be active during its daily interval")
+	}
+	if MaintenanceWindowActive(oldStart, oldEnd, "daily", nowInactive) {
+		t.Fatal("ancient daily window should be inactive outside its daily interval")
+	}
+	// Exact weekly alignment: add an exact multiple of 7 days (>300y).
+	weeksLater := oldStart.AddDate(0, 0, 7*16000)
+	if !MaintenanceWindowActive(oldStart, oldEnd, "weekly", weeksLater.Add(time.Hour)) {
+		t.Fatal("ancient weekly window should be active on matching weekday")
+	}
+	if MaintenanceWindowActive(oldStart, oldEnd, "weekly", weeksLater.Add(24*time.Hour+time.Hour)) {
+		t.Fatal("ancient weekly window should be inactive on non-matching weekday")
+	}
 }

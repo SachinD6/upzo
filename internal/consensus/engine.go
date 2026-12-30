@@ -227,16 +227,81 @@ type Engine struct {
 
 	notifyOnce sync.Once
 	notifySem  chan struct{}
+	subMu      sync.RWMutex
+	subCtx     context.Context
+	subCancel  context.CancelFunc
+	subClosed  bool
+	subWG      sync.WaitGroup
 }
 
 // NewEngine creates a consensus engine.
 func NewEngine(pool *pgxpool.Pool, q queue.Queue) *Engine {
+	subCtx, subCancel := context.WithCancel(context.Background())
 	return &Engine{
 		pool:      pool,
 		queue:     q,
 		Logger:    slog.Default(),
 		notifySem: make(chan struct{}, maxConcurrentNotifyFanout),
+		subCtx:    subCtx,
+		subCancel: subCancel,
 	}
+}
+
+// SetContext binds subscriber notification fanout to a cancellable parent
+// context. Call before ProcessResult begins.
+func (e *Engine) SetContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.initNotify()
+	e.subMu.Lock()
+	if e.subCancel != nil {
+		e.subCancel()
+	}
+	e.subCtx, e.subCancel = context.WithCancel(ctx)
+	e.subClosed = false
+	e.subMu.Unlock()
+}
+
+// Shutdown cancels pending and in-flight subscriber notifications and waits
+// until they finish or ctx expires.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	e.initNotify()
+	e.subMu.Lock()
+	e.subClosed = true
+	if e.subCancel != nil {
+		e.subCancel()
+	}
+	e.subMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.subWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *Engine) initNotify() {
+	e.notifyOnce.Do(func() {
+		if e.notifySem == nil {
+			e.notifySem = make(chan struct{}, maxConcurrentNotifyFanout)
+		}
+		e.subMu.Lock()
+		if e.subCtx == nil {
+			e.subCtx, e.subCancel = context.WithCancel(context.Background())
+		}
+		e.subMu.Unlock()
+	})
 }
 
 func monitorLockStripe(id uuid.UUID) uint32 {
@@ -348,7 +413,7 @@ func (e *Engine) ProcessResult(ctx context.Context, r model.CheckResult) (Transi
 		return tr, err
 	}
 
-	if e.maybeExpiryAlert(ctx, log, mon, r, newStatus, states) {
+	if e.maybeExpiryAlert(ctx, log, mon, r, newStatus, states, now) {
 		tr.Alerted = true
 	}
 
@@ -569,15 +634,26 @@ func (e *Engine) handleRecoveryTransition(ctx context.Context, log *slog.Logger,
 	return nil
 }
 
-func (e *Engine) maybeExpiryAlert(ctx context.Context, log *slog.Logger, mon monitorRecord, r model.CheckResult, newStatus model.MonitorStatus, states []model.RegionState) bool {
-	if r.TLSExpiry == nil || newStatus == model.StatusDown || newStatus == model.StatusMaintenance || newStatus == model.StatusPaused {
+func shouldSendExpiryAlert(mon monitorRecord, r model.CheckResult, newStatus model.MonitorStatus, now time.Time) bool {
+	if r.TLSExpiry == nil || newStatus == model.StatusMaintenance || newStatus == model.StatusPaused {
 		return false
+	}
+	// Allow domain_expiring to fire for expiring (not yet expired) domain checks
+	// even when failure_threshold==1 pushed the monitor to down.
+	if newStatus == model.StatusDown {
+		if mon.typ != string(model.MonitorDomain) || !r.TLSExpiry.After(now) {
+			return false
+		}
 	}
 	warnDays := mon.tlsWarnDays
 	if warnDays <= 0 {
 		warnDays = 14
 	}
-	if time.Until(*r.TLSExpiry) >= time.Duration(warnDays)*24*time.Hour {
+	return r.TLSExpiry.Sub(now) < time.Duration(warnDays)*24*time.Hour
+}
+
+func (e *Engine) maybeExpiryAlert(ctx context.Context, log *slog.Logger, mon monitorRecord, r model.CheckResult, newStatus model.MonitorStatus, states []model.RegionState, now time.Time) bool {
+	if !shouldSendExpiryAlert(mon, r, newStatus, now) {
 		return false
 	}
 	event, title, message := expiryAlert(mon, *r.TLSExpiry)
@@ -875,22 +951,37 @@ func (e *Engine) notifySubscribers(monitorID, incidentID string, n alerter.Subsc
 	if e.pool == nil {
 		return
 	}
-	e.notifyOnce.Do(func() {
-		if e.notifySem == nil {
-			e.notifySem = make(chan struct{}, maxConcurrentNotifyFanout)
-		}
-	})
+	e.initNotify()
+	e.subMu.RLock()
+	subCtx := e.subCtx
+	e.subMu.RUnlock()
+
+	select {
+	case e.notifySem <- struct{}{}:
+	case <-subCtx.Done():
+		return
+	}
+
+	e.subMu.RLock()
+	if e.subClosed || e.subCtx.Err() != nil {
+		e.subMu.RUnlock()
+		<-e.notifySem
+		return
+	}
+	e.subWG.Add(1)
+	runCtx := e.subCtx
+	e.subMu.RUnlock()
+
 	ids := []uuid.UUID{}
 	if parsed, err := uuid.Parse(monitorID); err == nil {
 		ids = append(ids, parsed)
 	}
 	base := e.AppBaseURL
 	pool := e.pool
-	sem := e.notifySem
 	go func() {
-		sem <- struct{}{}
-		defer func() { <-sem }()
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer e.subWG.Done()
+		defer func() { <-e.notifySem }()
+		ctx, cancel := context.WithTimeout(runCtx, 25*time.Second)
 		defer cancel()
 		alerter.NotifyStatusSubscribers(ctx, pool, base, ids, n)
 	}()

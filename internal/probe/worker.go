@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -182,17 +181,7 @@ func release(sem chan struct{}) { <-sem }
 
 func taskHost(task model.CheckTask) string {
 	target := stripScheme(task.Target)
-	if task.Type == model.MonitorTCP {
-		if host, _, err := net.SplitHostPort(target); err == nil {
-			return strings.ToLower(host)
-		}
-	}
-	if i := strings.IndexAny(target, "/?#"); i >= 0 {
-		target = target[:i]
-	}
-	if host, _, err := net.SplitHostPort(target); err == nil {
-		target = host
-	}
+	target = strings.TrimSuffix(target, ".")
 	if target == "" {
 		return "unknown"
 	}

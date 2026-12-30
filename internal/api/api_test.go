@@ -395,13 +395,93 @@ func TestPublicBadgeHandlerCacheHeaders(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/public/badge/core-api.svg", nil)
 	req.Header.Set("If-None-Match", etag)
+	req.Header.Set("Accept-Encoding", "gzip")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotModified {
 		t.Fatalf("If-None-Match should yield 304, got %d", rec.Code)
 	}
+	if rec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("304 must not set Content-Encoding, got %q", rec.Header().Get("Content-Encoding"))
+	}
 	if rec.Body.Len() != 0 {
 		t.Fatalf("304 must have empty body, got %q", rec.Body.String())
+	}
+
+	// Weak ETag comparison should also match.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/public/badge/core-api.svg", nil)
+	req.Header.Set("If-None-Match", "W/"+etag)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("weak If-None-Match should yield 304, got %d", rec.Code)
+	}
+}
+
+func TestClientIPIgnoresUntrustedHeaders(t *testing.T) {
+	prev := trustedProxyCIDRs
+	trustedProxyCIDRs = nil
+	defer func() { trustedProxyCIDRs = prev }()
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "203.0.113.10:5555"
+	req.Header.Set("X-Forwarded-For", "198.51.100.1")
+	req.Header.Set("X-Real-IP", "198.51.100.2")
+	req.Header.Set("True-Client-IP", "198.51.100.3")
+	if got := clientIP(req); got != "203.0.113.10" {
+		t.Fatalf("expected RemoteAddr host when no trusted proxies configured, got %q", got)
+	}
+
+	// When the immediate peer IS a trusted proxy, walk XFF right-to-left.
+	t.Setenv("UPZO_TRUSTED_PROXIES", "10.0.0.0/8")
+	trustedProxyCIDRs = loadTrustedProxyCIDRs()
+	req.RemoteAddr = "10.1.2.3:8080"
+	req.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.42, 10.2.3.4")
+	if got := clientIP(req); got != "203.0.113.42" {
+		t.Fatalf("expected rightmost untrusted XFF IP, got %q", got)
+	}
+}
+
+func TestImportHeartbeatGraceRoundTrip(t *testing.T) {
+	doc := []byte("version: 1\nmonitors:\n  - name: Cron\n    type: heartbeat\n    target: cron\n    interval_seconds: 300\n    heartbeat_grace_seconds: 120\n")
+	mons, err := parseImportMonitors("application/yaml", "", doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mons) != 1 || mons[0].HeartbeatGraceSeconds != 120 {
+		t.Fatalf("expected heartbeat_grace_seconds=120, got %+v", mons)
+	}
+}
+
+func TestStatusCacheInvalidateDuringRefresh(t *testing.T) {
+	cache := NewStatusCache(time.Minute)
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cache.nowFn = func() time.Time { return now }
+
+	cache.store("demo", model.PublicStatusPayload{Page: model.StatusPage{Slug: "demo", Title: "v1"}})
+	now = now.Add(2 * time.Minute) // expire
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	_, _, state, err := cache.GetOrLoad(context.Background(), "demo", func(context.Context) (model.PublicStatusPayload, error) {
+		close(started)
+		<-release
+		return model.PublicStatusPayload{Page: model.StatusPage{Slug: "demo", Title: "stale-refresh"}}, nil
+	})
+	if err != nil || state != CacheStale {
+		t.Fatalf("expected STALE, got state=%s err=%v", state, err)
+	}
+	<-started
+	cache.Invalidate("demo")
+	close(release)
+	time.Sleep(30 * time.Millisecond)
+
+	cache.mu.RLock()
+	_, exists := cache.entries["demo"]
+	cache.mu.RUnlock()
+	if exists {
+		t.Fatal("stale refresh must not repopulate invalidated slug")
 	}
 }
 

@@ -71,14 +71,14 @@ const NAME_PLACEHOLDERS: Record<ChannelType, string> = {
 function readSecretField(
   cfg: Record<string, unknown>,
   keys: string[],
-): { value: string; saved: boolean } {
+): { value: string; saved: boolean; key?: string } {
   for (const key of keys) {
     const raw = cfg[key];
     if (typeof raw === "string" && raw.length > 0) {
       if (raw === REDACTED_PLACEHOLDER) {
-        return { value: "", saved: true };
+        return { value: "", saved: true, key };
       }
-      return { value: raw, saved: false };
+      return { value: raw, saved: false, key };
     }
   }
   return { value: "", saved: false };
@@ -159,6 +159,7 @@ export function ChannelDrawer({
 
   // Track secrets already persisted on the server (returned as redacted placeholders)
   const [savedSecrets, setSavedSecrets] = useState<Record<string, boolean>>({});
+  const [savedSecretKeys, setSavedSecretKeys] = useState<Record<string, string>>({});
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -178,7 +179,7 @@ export function ChannelDrawer({
       const cfg = (channel.config ?? {}) as Record<string, unknown>;
       const bot = readSecretField(cfg, ["bot_token"]);
       const url = readSecretField(cfg, ["url", "webhook_url"]);
-      const secret = readSecretField(cfg, ["secret"]);
+      const secret = readSecretField(cfg, ["secret", "signing_secret"]);
       const pass = readSecretField(cfg, ["password", "smtp_pass"]);
       const pdKey = readSecretField(cfg, ["routing_key", "integration_key"]);
       const ogKey = readSecretField(cfg, ["api_key", "genie_key"]);
@@ -188,11 +189,17 @@ export function ChannelDrawer({
       setWebhookUrl(url.value);
       setWebhookSecret(secret.value);
       setEmailTo(
-        Array.isArray(cfg.to) ? cfg.to.join(", ") : String(cfg.to ?? ""),
+        Array.isArray(cfg.to)
+          ? cfg.to.join(", ")
+          : typeof cfg.to === "string" && cfg.to.length > 0
+            ? cfg.to
+            : Array.isArray(cfg.recipients)
+              ? cfg.recipients.join(", ")
+              : String(cfg.recipients ?? ""),
       );
       setSmtpHost(String(cfg.smtp_host ?? cfg.host ?? ""));
       setSmtpPort(String(cfg.smtp_port ?? cfg.port ?? "587"));
-      setSmtpFrom(String(cfg.from ?? ""));
+      setSmtpFrom(String(cfg.from ?? cfg.from_address ?? ""));
       setSmtpUser(String(cfg.username ?? ""));
       setSmtpPass(pass.value);
       setRoutingKey(pdKey.value);
@@ -206,6 +213,14 @@ export function ChannelDrawer({
         password: pass.saved,
         routing_key: pdKey.saved,
         api_key: ogKey.saved,
+      });
+      setSavedSecretKeys({
+        ...(bot.key ? { bot_token: bot.key } : {}),
+        ...(url.key ? { webhook_url: url.key } : {}),
+        ...(secret.key ? { secret: secret.key } : {}),
+        ...(pass.key ? { password: pass.key } : {}),
+        ...(pdKey.key ? { routing_key: pdKey.key } : {}),
+        ...(ogKey.key ? { api_key: ogKey.key } : {}),
       });
     } else {
       setName("");
@@ -232,6 +247,7 @@ export function ChannelDrawer({
       setOpsgenieKey("");
       setOpsgenieRegion("us");
       setSavedSecrets({});
+      setSavedSecretKeys({});
     }
   }, [open, channel]);
 
@@ -251,7 +267,13 @@ export function ChannelDrawer({
       return;
     }
 
-    let config: Record<string, unknown> = {};
+    const existingCfg = sameTypeAsExisting
+      ? ((channel?.config ?? {}) as Record<string, unknown>)
+      : {};
+    const config: Record<string, unknown> = sameTypeAsExisting
+      ? { ...existingCfg }
+      : {};
+
     if (type === "telegram") {
       const hasToken =
         Boolean(botToken.trim()) ||
@@ -260,10 +282,11 @@ export function ChannelDrawer({
         setError("Both Bot Token and Chat ID are required for Telegram.");
         return;
       }
-      config = {
-        bot_token: botToken.trim(),
-        chat_id: chatId.trim(),
-      };
+      const botKey = sameTypeAsExisting
+        ? (savedSecretKeys.bot_token ?? "bot_token")
+        : "bot_token";
+      config[botKey] = botToken.trim();
+      config.chat_id = chatId.trim();
     } else if (type === "discord" || type === "slack") {
       const hasUrl =
         Boolean(webhookUrl.trim()) ||
@@ -272,10 +295,13 @@ export function ChannelDrawer({
         setError("Webhook URL is required.");
         return;
       }
-      config = {
-        webhook_url: webhookUrl.trim(),
-        url: webhookUrl.trim(),
-      };
+      if (webhookUrl.trim()) {
+        config.webhook_url = webhookUrl.trim();
+        config.url = webhookUrl.trim();
+      } else if (sameTypeAsExisting) {
+        const urlKey = savedSecretKeys.webhook_url ?? "webhook_url";
+        config[urlKey] = "";
+      }
     } else if (type === "webhook") {
       const hasUrl =
         Boolean(webhookUrl.trim()) ||
@@ -284,31 +310,62 @@ export function ChannelDrawer({
         setError("Endpoint URL is required.");
         return;
       }
-      config = {
-        url: webhookUrl.trim(),
-      };
+      if (webhookUrl.trim()) {
+        config.url = webhookUrl.trim();
+        if (sameTypeAsExisting && "webhook_url" in existingCfg) {
+          config.webhook_url = webhookUrl.trim();
+        }
+      } else if (sameTypeAsExisting) {
+        const urlKey = savedSecretKeys.webhook_url ?? "url";
+        config[urlKey] = "";
+      }
+      const secretKey = sameTypeAsExisting
+        ? (savedSecretKeys.secret ?? "secret")
+        : "secret";
       if (webhookSecret.trim()) {
-        config.secret = webhookSecret.trim();
+        config[secretKey] = webhookSecret.trim();
       } else if (sameTypeAsExisting && savedSecrets.secret) {
         // Explicit empty string tells the server mergeChannelConfig to preserve existing secret
-        config.secret = "";
+        config[secretKey] = "";
       }
     } else if (type === "email") {
       if (!emailTo.trim()) {
         setError("Enter at least one recipient email address.");
         return;
       }
-      config = {
-        to: emailTo
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        smtp_host: smtpHost.trim(),
-        smtp_port: parseInt(smtpPort, 10) || 587,
-        from: smtpFrom.trim(),
-        username: smtpUser.trim(),
-        password: smtpPass,
-      };
+      const parsedTo = emailTo
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const initialRecipientsStr = Array.isArray(existingCfg.recipients)
+        ? existingCfg.recipients.join(", ")
+        : String(existingCfg.recipients ?? "");
+      if (
+        !sameTypeAsExisting ||
+        !("recipients" in existingCfg) ||
+        "to" in existingCfg ||
+        emailTo.trim() !== initialRecipientsStr.trim()
+      ) {
+        config.to = parsedTo;
+      }
+      config.smtp_host = smtpHost.trim();
+      config.smtp_port = parseInt(smtpPort, 10) || 587;
+      const initialFrom = String(
+        existingCfg.from ?? existingCfg.from_address ?? "",
+      );
+      if (
+        !sameTypeAsExisting ||
+        !("from_address" in existingCfg) ||
+        "from" in existingCfg ||
+        smtpFrom.trim() !== initialFrom.trim()
+      ) {
+        config.from = smtpFrom.trim();
+      }
+      config.username = smtpUser.trim();
+      const passKey = sameTypeAsExisting
+        ? (savedSecretKeys.password ?? "password")
+        : "password";
+      config[passKey] = smtpPass;
     } else if (type === "pagerduty") {
       const hasKey =
         Boolean(routingKey.trim()) ||
@@ -317,7 +374,10 @@ export function ChannelDrawer({
         setError("PagerDuty routing key is required.");
         return;
       }
-      config = { routing_key: routingKey.trim() };
+      const pdKeyName = sameTypeAsExisting
+        ? (savedSecretKeys.routing_key ?? "routing_key")
+        : "routing_key";
+      config[pdKeyName] = routingKey.trim();
     } else if (type === "opsgenie") {
       const hasKey =
         Boolean(opsgenieKey.trim()) ||
@@ -326,10 +386,21 @@ export function ChannelDrawer({
         setError("Opsgenie API key is required.");
         return;
       }
-      config = {
-        api_key: opsgenieKey.trim(),
-        api_url: opsgenieRegion === "eu" ? OPSGENIE_EU_URL : OPSGENIE_US_URL,
-      };
+      const ogKeyName = sameTypeAsExisting
+        ? (savedSecretKeys.api_key ?? "api_key")
+        : "api_key";
+      config[ogKeyName] = opsgenieKey.trim();
+      const initialOpsgenieRegion = sameTypeAsExisting
+        ? readOpsgenieRegion(existingCfg)
+        : opsgenieRegion;
+      const hasExistingApiUrl =
+        sameTypeAsExisting &&
+        typeof existingCfg.api_url === "string" &&
+        existingCfg.api_url.trim().length > 0;
+      if (!hasExistingApiUrl || opsgenieRegion !== initialOpsgenieRegion) {
+        config.api_url =
+          opsgenieRegion === "eu" ? OPSGENIE_EU_URL : OPSGENIE_US_URL;
+      }
     }
 
     setSubmitting(true);

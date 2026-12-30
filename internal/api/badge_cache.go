@@ -50,7 +50,7 @@ func (c *BadgeCache) Get(slug string) (svg []byte, etag string, hit bool) {
 	if !ok || !now.Before(e.expiresAt) {
 		return nil, "", false
 	}
-	return e.svg, e.etag, true
+	return append([]byte(nil), e.svg...), e.etag, true
 }
 
 // Put stores svg for slug, computing its ETag, evicting expired then oldest

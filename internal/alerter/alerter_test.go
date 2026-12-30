@@ -162,6 +162,7 @@ func TestSendTestWebhookSigned(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("UPZO_ALLOW_PRIVATE_WEBHOOKS", "true")
 	cfg, _ := json.Marshal(map[string]any{"url": srv.URL, "secret": "whsec"})
 	ch := model.NotificationChannel{
 		ID:      uuid.New(),
@@ -201,6 +202,7 @@ func TestSendTestTelegramUsesHTMLAndMockAPI(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("UPZO_ALLOW_PRIVATE_WEBHOOKS", "true")
 	cfg, _ := json.Marshal(map[string]any{
 		"bot_token": "TOKEN",
 		"chat_id":   float64(-1001234),

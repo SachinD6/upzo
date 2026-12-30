@@ -338,7 +338,7 @@ export const api = {
     if (etag) headers["If-None-Match"] = etag;
     const res = await fetch(
       buildApiUrl(`/api/v1/public/status/${encodeURIComponent(slug)}`),
-      { headers, cache: "no-cache" },
+      { headers, credentials: "include", cache: "no-cache" },
     );
     const cacheHeader = res.headers.get("X-Upzo-Cache");
     const nextEtag = res.headers.get("ETag");

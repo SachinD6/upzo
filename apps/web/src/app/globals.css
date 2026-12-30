@@ -2,7 +2,8 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-:root {
+:root,
+.light {
   /* Surfaces (soft architectural shell + crisp floating white workspace) */
   --shell: #f3f3f5;
   --canvas: #ffffff;
@@ -15,26 +16,31 @@
   /* Typography */
   --ink: #121211;
   --secondary: #5d5d57;
-  --muted: #8c8c85;
+  --muted: #686862;
 
   /* Semantic Status (colorblind-friendly, restrained) */
   --status-up: #0d9488;
+  --status-up-text: #0f766e;
   --status-up-soft: #effbf9;
   --status-up-border: #b2ebe3;
 
   --status-degraded: #d97706;
+  --status-degraded-text: #b45309;
   --status-degraded-soft: #fff9ec;
   --status-degraded-border: #fae0a8;
 
   --status-down: #dc2626;
+  --status-down-text: #b91c1c;
   --status-down-soft: #fef3f2;
   --status-down-border: #fcc9c5;
 
   --status-maintenance: #2563eb;
+  --status-maintenance-text: #1d4ed8;
   --status-maintenance-soft: #f0f6ff;
   --status-maintenance-border: #c4dcfe;
 
   --status-paused: #78716c;
+  --status-paused-text: #57534e;
   --status-paused-soft: #f5f5f4;
   --status-paused-border: #e7e5e4;
 
@@ -72,26 +78,31 @@
   /* Typography */
   --ink: #f5f5f2;
   --secondary: #a3a39b;
-  --muted: #6e6e67;
+  --muted: #909088;
 
   /* Semantic Status */
   --status-up: #14b8a6;
+  --status-up-text: #2dd4bf;
   --status-up-soft: rgb(20 184 166 / 0.12);
   --status-up-border: rgb(20 184 166 / 0.28);
 
   --status-degraded: #f59e0b;
+  --status-degraded-text: #f59e0b;
   --status-degraded-soft: rgb(245 158 11 / 0.12);
   --status-degraded-border: rgb(245 158 11 / 0.28);
 
   --status-down: #ef4444;
+  --status-down-text: #f87171;
   --status-down-soft: rgb(239 68 68 / 0.13);
   --status-down-border: rgb(239 68 68 / 0.3);
 
   --status-maintenance: #3b82f6;
+  --status-maintenance-text: #60a5fa;
   --status-maintenance-soft: rgb(59 130 246 / 0.12);
   --status-maintenance-border: rgb(59 130 246 / 0.3);
 
   --status-paused: #78716c;
+  --status-paused-text: #a8a29e;
   --status-paused-soft: rgb(120 113 108 / 0.14);
   --status-paused-border: rgb(120 113 108 / 0.28);
 

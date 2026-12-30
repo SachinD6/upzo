@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { useOverlay } from "@/lib/overlay";
 import { canMutate } from "@/lib/roles";
 import { cn } from "@/lib/utils";
 import { BrandMark } from "@/components/brand-mark";
@@ -130,9 +131,9 @@ export function LiveStreamBadge({ state }: { state: StreamState }) {
       className={cn(
         "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium select-none transition-colors duration-150",
         isLive &&
-          "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up)]",
+          "border-[var(--status-up-border)] bg-[var(--status-up-soft)] text-[var(--status-up-text)]",
         isConnecting &&
-          "border-[var(--status-degraded-border)] bg-[var(--status-degraded-soft)] text-[var(--status-degraded)]",
+          "border-[var(--status-degraded-border)] bg-[var(--status-degraded-soft)] text-[var(--status-degraded-text)]",
         !isLive && !isConnecting && "border-border bg-subtle text-muted",
       )}
       title={`Event stream: ${state}`}
@@ -251,41 +252,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 }
 
-function CollapsedTooltip({
-  label,
-  count,
-  isAlert,
-}: {
-  label: string;
-  count?: number;
-  isAlert?: boolean;
-}) {
-  return (
-    <span
-      role="tooltip"
-      className={cn(
-        "pointer-events-none absolute left-full top-1/2 z-40 ml-2.5 -translate-y-1/2 whitespace-nowrap",
-        "inline-flex items-center gap-2 rounded-lg border border-border bg-elevated px-2.5 py-1.5 text-xs font-medium text-ink shadow-[var(--shadow-md)]",
-        "opacity-0 -translate-x-1 transition-all duration-150 group-hover:opacity-100 group-hover:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:translate-x-0",
-      )}
-    >
-      <span>{label}</span>
-      {count !== undefined && count > 0 && (
-        <span
-          className={cn(
-            "inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[10px] font-medium tabular-nums",
-            isAlert
-              ? "bg-[var(--status-down-soft)] text-[var(--status-down)] border border-[var(--status-down-border)]"
-              : "bg-subtle text-muted",
-          )}
-        >
-          {count}
-        </span>
-      )}
-    </span>
-  );
-}
-
 function AppShellInner({
   children,
   pathname,
@@ -305,9 +271,31 @@ function AppShellInner({
     incidents: 0,
   });
 
+  const mobileNavRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const refreshTimerRef = useRef<number | null>(null);
+
   const { state: streamState } = useEventsContext();
   const crumb = getBreadcrumb(pathname);
   const writable = canMutate(user?.role);
+
+  const closeMobileNav = useCallback(() => setMobileOpen(false), []);
+  useOverlay({
+    open: mobileOpen,
+    onClose: closeMobileNav,
+    containerRef: mobileNavRef,
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -331,15 +319,22 @@ function AppShellInner({
 
   useStreamListener((evt) => {
     if (evt.type === "monitor_status" || evt.type === "incident_updated") {
-      api
-        .overview()
-        .then((ov) =>
-          setCounts({
-            monitors: ov.total_monitors ?? 0,
-            incidents: ov.active_incidents ?? 0,
-          }),
-        )
-        .catch(() => {});
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+      refreshTimerRef.current = window.setTimeout(() => {
+        refreshTimerRef.current = null;
+        api
+          .overview()
+          .then((ov) => {
+            if (!mountedRef.current) return;
+            setCounts({
+              monitors: ov.total_monitors ?? 0,
+              incidents: ov.active_incidents ?? 0,
+            });
+          })
+          .catch(() => {});
+      }, 1500);
     }
   });
 
@@ -357,20 +352,6 @@ function AppShellInner({
   useEffect(() => {
     setMobileOpen(false);
   }, [pathname]);
-
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMobileOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prev;
-    };
-  }, [mobileOpen]);
 
   const isActive = (href: string) =>
     href === "/" ? pathname === "/" : pathname.startsWith(href);
@@ -428,10 +409,10 @@ function AppShellInner({
               type="button"
               onClick={() => setCollapsed(false)}
               aria-label="Expand sidebar"
+              title="Expand sidebar"
               className="group relative flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface text-muted hover:text-ink hover:border-border-strong shadow-[var(--shadow-xs)] transition-all duration-150 active:scale-[0.985] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
             >
               <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.6} />
-              <CollapsedTooltip label="Expand sidebar" />
             </button>
           </div>
         )}
@@ -439,10 +420,7 @@ function AppShellInner({
         {/* Navigation with floating white active pill */}
         <nav
           aria-label="Primary navigation"
-          className={cn(
-            "flex-1 px-2.5 py-2 space-y-5",
-            isCollapsed ? "overflow-visible" : "overflow-y-auto",
-          )}
+          className="flex-1 overflow-y-auto overflow-x-hidden px-2.5 py-2 space-y-5"
         >
           {NAV_GROUPS.map((group) => (
             <div key={group.label}>
@@ -465,6 +443,13 @@ function AppShellInner({
                       key={item.href}
                       href={item.href}
                       aria-label={isCollapsed ? item.label : undefined}
+                      title={
+                        isCollapsed
+                          ? countKey && countVal > 0
+                            ? `${item.label} (${countVal})`
+                            : item.label
+                          : undefined
+                      }
                       className={cn(
                         "group relative flex items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-[13px] font-medium transition-all duration-150",
                         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
@@ -497,7 +482,7 @@ function AppShellInner({
                               className={cn(
                                 "inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 font-mono text-[10.5px] font-medium tabular-nums",
                                 isAlertCount
-                                  ? "bg-[var(--status-down-soft)] text-[var(--status-down)] border border-[var(--status-down-border)]"
+                                  ? "bg-[var(--status-down-soft)] text-[var(--status-down-text)] border border-[var(--status-down-border)]"
                                   : "bg-ink/[0.05] text-muted",
                               )}
                             >
@@ -505,13 +490,6 @@ function AppShellInner({
                             </span>
                           )}
                         </>
-                      )}
-                      {isCollapsed && (
-                        <CollapsedTooltip
-                          label={item.label}
-                          count={countKey ? countVal : undefined}
-                          isAlert={isAlertCount}
-                        />
                       )}
                     </Link>
                   );
@@ -533,6 +511,7 @@ function AppShellInner({
             </div>
           )}
           <div
+            title={isCollapsed ? user?.name || user?.email || "Operator" : undefined}
             className={cn(
               "group relative flex items-center gap-2.5 rounded-xl p-2 transition-colors",
               !isCollapsed &&
@@ -543,7 +522,7 @@ function AppShellInner({
             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent text-accent-fg text-[11px] font-semibold uppercase">
               {user?.name?.slice(0, 1) || user?.email?.slice(0, 1) || "A"}
             </div>
-            {!isCollapsed ? (
+            {!isCollapsed && (
               <>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium text-ink leading-4">
@@ -563,10 +542,6 @@ function AppShellInner({
                   <LogOut className="h-3.5 w-3.5" strokeWidth={1.6} />
                 </button>
               </>
-            ) : (
-              <CollapsedTooltip
-                label={user?.name || user?.email || "Operator"}
-              />
             )}
           </div>
         </div>
@@ -589,7 +564,9 @@ function AppShellInner({
       {/* Mobile drawer nav */}
       {mobileOpen && (
         <div
-          className="fixed inset-0 z-50 md:hidden flex"
+          ref={mobileNavRef}
+          tabIndex={-1}
+          className="fixed inset-0 z-50 md:hidden flex focus:outline-none"
           role="dialog"
           aria-modal="true"
           aria-label="Navigation menu"

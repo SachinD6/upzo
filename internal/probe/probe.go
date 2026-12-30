@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -28,12 +29,19 @@ const (
 // Runner executes probe checks. It is safe for concurrent use; HTTP transports
 // are pooled per TLS verification mode.
 type Runner struct {
-	transports transportPool
+	transports  transportPool
+	rdapClient  *http.Client
+	rdapBaseURL string
+	rdapCache   *rdapTTLCache
 }
 
 // NewRunner constructs a probe runner.
 func NewRunner() *Runner {
-	return &Runner{}
+	return &Runner{
+		rdapClient:  newRDAPClient(),
+		rdapBaseURL: defaultRDAPBaseURL,
+		rdapCache:   newRDAPTTLCache(defaultRDAPCacheTTL, defaultRDAPCacheMaxEntries),
+	}
 }
 
 // CloseIdleConnections closes any idle pooled HTTP keep-alive connections.
@@ -42,6 +50,9 @@ func (r *Runner) CloseIdleConnections() {
 		return
 	}
 	r.transports.closeIdle()
+	if r.rdapClient != nil {
+		r.rdapClient.CloseIdleConnections()
+	}
 }
 
 // Execute runs a single check task and returns its normalized result. It never

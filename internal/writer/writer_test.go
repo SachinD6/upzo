@@ -2,6 +2,7 @@ package writer
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,5 +257,64 @@ func TestUnnestParamEncoding(t *testing.T) {
 		if len(buf) == 0 {
 			t.Fatalf("pgx Encode returned empty buffer for %s", tc.name)
 		}
+	}
+}
+
+func TestUpdateSQLPreservesOrderBy(t *testing.T) {
+	rsIdx := strings.Index(updateRegionStatesSQL, "ORDER BY u.monitor_id, u.region")
+	rsConflict := strings.Index(updateRegionStatesSQL, "ON CONFLICT")
+	if rsIdx < 0 || rsIdx > rsConflict {
+		t.Fatalf("updateRegionStatesSQL must contain ORDER BY u.monitor_id, u.region before ON CONFLICT")
+	}
+
+	roIdx := strings.Index(updateRollupsSQL, "ORDER BY u.monitor_id, u.bucket")
+	roConflict := strings.Index(updateRollupsSQL, "ON CONFLICT")
+	if roIdx < 0 || roIdx > roConflict {
+		t.Fatalf("updateRollupsSQL must contain ORDER BY u.monitor_id, u.bucket before ON CONFLICT")
+	}
+}
+
+func TestEnqueueSyncWaitsForShutdownFlush(t *testing.T) {
+	var flushed atomic.Int32
+	w := NewWriter(nil, nil, Config{
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+	})
+	w.persistFn = func(_ context.Context, batch []model.CheckResult) error {
+		time.Sleep(40 * time.Millisecond)
+		flushed.Add(int32(len(batch)))
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- w.Run(ctx)
+	}()
+
+	ackCh := make(chan error, 1)
+	go func() {
+		ackCh <- w.EnqueueSync(ctx, model.CheckResult{MonitorID: uuid.New(), Region: "us-east", Ok: true})
+	}()
+
+	// Give EnqueueSync time to place the item into w.in, then cancel ctx.
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-ackCh:
+		if err != nil {
+			t.Fatalf("expected nil ack after shutdown flush of accepted item, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EnqueueSync shutdown flush")
+	}
+	if got := flushed.Load(); got != 1 {
+		t.Fatalf("flushed=%d want 1", got)
+	}
+	<-runDone
+
+	if err := w.EnqueueSync(context.Background(), model.CheckResult{MonitorID: uuid.New()}); err != ErrStopped {
+		t.Fatalf("expected ErrStopped after Run exit, got %v", err)
 	}
 }

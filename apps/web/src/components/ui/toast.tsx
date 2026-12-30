@@ -4,6 +4,8 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
+  useRef,
   useState,
 } from "react";
 import { X } from "lucide-react";
@@ -47,8 +49,22 @@ const accentRingClasses: Record<ToastVariant, string> = {
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
   const dismiss = useCallback((id: number) => {
+    const timerId = timersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      timersRef.current.delete(id);
+    }
     setItems((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
@@ -63,13 +79,17 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       variant?: ToastVariant;
     }) => {
       const id = nextId++;
-      setItems((prev) => [
-        ...prev.slice(-4),
-        { id, title, description, variant },
-      ]);
-      setTimeout(() => dismiss(id), variant === "error" ? 5000 : 3200);
+      setItems((prev) => {
+        const next = [...prev.slice(-4), { id, title, description, variant }];
+        return next;
+      });
+      const timerId = window.setTimeout(() => {
+        timersRef.current.delete(id);
+        setItems((prev) => prev.filter((item) => item.id !== id));
+      }, variant === "error" ? 5000 : 3200);
+      timersRef.current.set(id, timerId);
     },
-    [dismiss],
+    [],
   );
 
   const success = useCallback(

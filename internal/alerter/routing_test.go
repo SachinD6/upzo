@@ -1,7 +1,13 @@
 package alerter
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -71,5 +77,79 @@ func TestBuildOpsgenieCreatePayload(t *testing.T) {
 	}
 	if got["description"] != "connection refused" {
 		t.Fatalf("description=%v", got["description"])
+	}
+}
+
+func TestTruncateUTF8AndOpsgenieCaps(t *testing.T) {
+	s := strings.Repeat("🔥", 50)
+	got := truncate(s, 130)
+	if len(got) > 130 || !utf8.ValidString(got) {
+		t.Fatalf("truncate split UTF-8 rune: len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+
+	ev := model.AlertEvent{
+		Event:          "down",
+		Title:          strings.Repeat("é", 200),
+		IdempotencyKey: strings.Repeat("a", 800),
+		Message:        strings.Repeat("x", 20000),
+	}
+	p := BuildOpsgenieCreatePayload(ev)
+	if len(p["alias"].(string)) > 512 {
+		t.Fatalf("alias not capped: %d", len(p["alias"].(string)))
+	}
+	if len(p["description"].(string)) > 15000 {
+		t.Fatalf("description not capped: %d", len(p["description"].(string)))
+	}
+	if !utf8.ValidString(p["message"].(string)) || len(p["message"].(string)) > 130 {
+		t.Fatalf("message invalid/too long: len=%d valid=%v", len(p["message"].(string)), utf8.ValidString(p["message"].(string)))
+	}
+}
+
+func TestSafeAlertHTTPClientBlocksLoopback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("UPZO_ALLOW_PRIVATE_WEBHOOKS", "")
+	a := New(nil, nil)
+	cfg, _ := json.Marshal(map[string]any{"webhook_url": srv.URL})
+	if err := a.sendWebhook(context.Background(), model.ChannelWebhook, cfg, model.AlertEvent{Event: "test"}); err == nil {
+		t.Fatal("expected alert webhook client to block loopback by default")
+	}
+	if err := a.postJSON(context.Background(), "pagerduty", srv.URL, []byte(`{}`), nil); err == nil {
+		t.Fatal("expected postJSON client to block loopback by default")
+	}
+}
+
+func TestTelegramPollerRejectsUnauthorizedChat(t *testing.T) {
+	p := NewTelegramPoller(nil, "tok")
+	p.AllowedChatIDs = map[int64]bool{111: true}
+	var answered string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if strings.HasSuffix(r.URL.Path, "answerCallbackQuery") {
+			answered, _ = body["text"].(string)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer srv.Close()
+
+	cq := &telegramCallbackQuery{
+		ID:   "q1",
+		Data: "ack:11111111-1111-1111-1111-111111111111",
+		Message: &telegramMessage{
+			MessageID: 1,
+			Chat: struct {
+				ID int64 `json:"id"`
+			}{ID: 999},
+		},
+	}
+	if err := p.handleCallback(context.Background(), srv.Client(), srv.URL, cq); err == nil {
+		t.Fatal("expected unauthorized chat callback to be rejected")
+	}
+	if answered != "Unauthorized chat" {
+		t.Fatalf("expected Unauthorized chat answer, got %q", answered)
 	}
 }

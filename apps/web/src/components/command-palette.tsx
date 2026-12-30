@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { useOverlay } from "@/lib/overlay";
 import { canMutate } from "@/lib/roles";
 import { cn, formatLatency } from "@/lib/utils";
 import { StatusDot } from "@/components/ui/status-dot";
@@ -48,19 +49,24 @@ export function CommandPalette({
   const { user } = useAuth();
   const { resolvedTheme, setTheme } = useTheme();
   const writable = canMutate(user?.role);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [monitors, setMonitors] = useState<Monitor[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
 
+  useOverlay({
+    open,
+    onClose,
+    containerRef: dialogRef,
+    initialFocusRef: inputRef,
+  });
+
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setActiveIndex(0);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
     let cancelled = false;
     api
       .listMonitors()
@@ -72,8 +78,6 @@ export function CommandPalette({
       });
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
-      document.body.style.overflow = prevOverflow;
     };
   }, [open]);
 
@@ -98,7 +102,7 @@ export function CommandPalette({
         id: "nav-monitors",
         group: "Pages",
         label: "Monitors",
-        hint: "HTTP, TCP, DNS, TLS, heartbeat",
+        hint: "HTTP, TCP, DNS, TLS, Ping, Domain, Heartbeat",
         icon: <Activity className="h-4 w-4" strokeWidth={1.55} />,
         onSelect: go("/monitors"),
       },
@@ -122,7 +126,7 @@ export function CommandPalette({
         id: "nav-channels",
         group: "Pages",
         label: "Alert Channels",
-        hint: "Telegram, Slack, Discord, Webhook, Email",
+        hint: "Telegram, Slack, Discord, Webhook, Email, PagerDuty, Opsgenie",
         icon: <Bell className="h-4 w-4" strokeWidth={1.55} />,
         onSelect: go("/channels"),
       },
@@ -158,8 +162,8 @@ export function CommandPalette({
             id: "act-new-monitor",
             group: "Actions",
             label: "Create monitor",
-            hint: "Add an HTTP, TCP, DNS, TLS, or heartbeat check",
-            keywords: "new add check endpoint",
+            hint: "Add an HTTP, TCP, DNS, TLS, Ping, Domain, or Heartbeat check",
+            keywords: "new add check endpoint icmp rdap",
             icon: <Plus className="h-4 w-4" strokeWidth={1.65} />,
             onSelect: go("/monitors?new=1"),
           },
@@ -185,8 +189,8 @@ export function CommandPalette({
             id: "act-new-channel",
             group: "Actions",
             label: "Add notification channel",
-            hint: "Connect Telegram, Slack, Discord, or Webhook",
-            keywords: "alert notify",
+            hint: "Connect Telegram, Slack, Discord, Webhook, Email, PagerDuty, or Opsgenie",
+            keywords: "alert notify pagerduty opsgenie",
             icon: <Bell className="h-4 w-4" strokeWidth={1.6} />,
             onSelect: go("/channels?new=1"),
           },
@@ -249,10 +253,7 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === "ArrowDown") {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
         setActiveIndex((prev) =>
           items.length ? (prev + 1) % items.length : 0,
@@ -270,7 +271,7 @@ export function CommandPalette({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, items, activeIndex, onClose]);
+  }, [open, items, activeIndex]);
 
   if (!open) return null;
 
@@ -278,7 +279,9 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-start justify-center pt-[13vh] px-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-[70] flex items-start justify-center pt-[13vh] px-4 focus:outline-none"
       role="dialog"
       aria-modal="true"
       aria-label="Command palette"

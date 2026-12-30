@@ -3,13 +3,13 @@ package queue
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -18,7 +18,8 @@ import (
 
 const (
 	pgMaxAttempts     = 5
-	pgStaleLockAfter  = 2 * time.Minute
+	pgHandlerTimeout  = 2 * time.Minute
+	pgStaleLockAfter  = 5 * time.Minute
 	pgDefaultBatch    = 32
 	pgResultBatch     = 1000
 	pgDefaultPoll     = 500 * time.Millisecond
@@ -194,6 +195,14 @@ func (q *PostgresQueue) isClosed() bool {
 	}
 }
 
+func (q *PostgresQueue) shouldReleaseOnError(ctx context.Context) bool {
+	return (ctx != nil && ctx.Err() != nil) || q.isClosed()
+}
+
+func newClaimToken(workerID string) string {
+	return workerID + ":" + uuid.NewString()
+}
+
 func (q *PostgresQueue) reclaimStale(ctx context.Context) {
 	_, err := q.pool.Exec(ctx, `
 		UPDATE task_queue
@@ -206,6 +215,7 @@ func (q *PostgresQueue) reclaimStale(ctx context.Context) {
 }
 
 func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, handler func(context.Context, []byte) error) (int, error) {
+	claimID := newClaimToken(q.workerID)
 	rows, err := q.pool.Query(ctx, `
 		WITH claimed AS (
 			SELECT id
@@ -219,7 +229,7 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 		SET locked_by = $3, locked_at = now(), attempts = q.attempts + 1
 		FROM claimed
 		WHERE q.id = claimed.id
-		RETURNING q.id, q.payload, q.attempts`, topic, limit, q.workerID)
+		RETURNING q.id, q.payload, q.attempts`, topic, limit, claimID)
 	if err != nil {
 		return 0, err
 	}
@@ -246,7 +256,7 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 		wg.Add(1)
 		go func(r pgRow) {
 			defer wg.Done()
-			hctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			hctx, cancel := context.WithTimeout(ctx, pgHandlerTimeout)
 			defer cancel()
 			herr := handler(hctx, r.payload)
 			if herr == nil {
@@ -255,7 +265,9 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 				mu.Unlock()
 				return
 			}
-			if ctx.Err() != nil && (errors.Is(herr, context.Canceled) || errors.Is(herr, context.DeadlineExceeded)) {
+			// Treat any handler error during shutdown (including writer.ErrStopped)
+			// as a clean release so we neither burn attempts nor drop messages.
+			if q.shouldReleaseOnError(ctx) {
 				mu.Lock()
 				releaseIDs = append(releaseIDs, r.id)
 				mu.Unlock()
@@ -280,14 +292,14 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 	if len(deleteIDs) > 0 {
 		if _, err := q.pool.Exec(cleanupCtx,
 			`DELETE FROM task_queue WHERE id = ANY($1::bigint[]) AND locked_by = $2`,
-			deleteIDs, q.workerID); err != nil && ctx.Err() == nil {
+			deleteIDs, claimID); err != nil && ctx.Err() == nil {
 			slog.Warn("postgres queue batch delete failed", "topic", topic, "count", len(deleteIDs), "err", err)
 		}
 	}
 	if len(releaseIDs) > 0 {
 		if _, err := q.pool.Exec(cleanupCtx,
 			`UPDATE task_queue SET locked_by = NULL, locked_at = NULL, attempts = GREATEST(attempts - 1, 0) WHERE id = ANY($1::bigint[]) AND locked_by = $2`,
-			releaseIDs, q.workerID); err != nil {
+			releaseIDs, claimID); err != nil {
 			slog.Warn("postgres queue batch release failed", "topic", topic, "count", len(releaseIDs), "err", err)
 		}
 	}
@@ -308,7 +320,7 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 			    available_at = now() + make_interval(secs => r.secs)
 			FROM unnest($1::bigint[], $2::float8[]) AS r(id, secs)
 			WHERE q.id = r.id AND q.locked_by = $3`,
-			ids, backoffs, q.workerID); err != nil && ctx.Err() == nil {
+			ids, backoffs, claimID); err != nil && ctx.Err() == nil {
 			slog.Warn("postgres queue batch requeue failed", "topic", topic, "count", len(retries), "err", err)
 		}
 	}

@@ -285,41 +285,68 @@ function MonitorsPageContent() {
     setImporting(true);
     try {
       let payload: { monitors?: unknown; format?: "yaml"; yaml?: string };
+      let parsedAsJson = false;
+      let parsedJson: unknown;
       try {
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          payload = { monitors: parsed };
-        } else if (
-          parsed &&
-          typeof parsed === "object" &&
-          "monitors" in parsed
-        ) {
-          payload = parsed as { monitors?: unknown };
-        } else {
-          payload = { format: "yaml", yaml: raw };
-        }
+        parsedJson = JSON.parse(raw) as unknown;
+        parsedAsJson = true;
       } catch {
         payload = { format: "yaml", yaml: raw };
       }
 
-      const res = await api.importMonitors(payload);
+      if (parsedAsJson) {
+        if (Array.isArray(parsedJson)) {
+          payload = { monitors: parsedJson };
+        } else if (
+          parsedJson &&
+          typeof parsedJson === "object" &&
+          "monitors" in parsedJson &&
+          Array.isArray((parsedJson as { monitors: unknown }).monitors)
+        ) {
+          payload = { monitors: (parsedJson as { monitors: unknown[] }).monitors };
+        } else {
+          setImportError(
+            'Invalid JSON import format. Provide a JSON array of monitors or an object with a "monitors" array.',
+          );
+          setImporting(false);
+          return;
+        }
+      }
+
+      const res = await api.importMonitors(payload!);
       const created = res.created?.length ?? 0;
       const failed = res.errors?.length ?? 0;
-      if (created > 0) {
-        toast.success(
-          `Imported ${created} monitor${created === 1 ? "" : "s"}`,
-          failed ? `${failed} skipped` : undefined,
-        );
+      const errorSummary = (res.errors ?? [])
+        .map((e) => {
+          const label = e.slug ? e.slug : `#${e.index + 1}`;
+          return `${label}: ${e.error}`;
+        })
+        .join("\n");
+
+      if (created > 0 && failed === 0) {
+        toast.success(`Imported ${created} monitor${created === 1 ? "" : "s"}`);
         setImportOpen(false);
         setImportText("");
         setImportFileName(null);
         setImportError(null);
         await loadMonitors(true);
+      } else if (created > 0 && failed > 0) {
+        setImportError(
+          `Imported ${created} monitor${created === 1 ? "" : "s"}, ${failed} failed:\n${errorSummary}`,
+        );
+        toast.success(
+          `Imported ${created} monitor${created === 1 ? "" : "s"}`,
+          `${failed} failed — see details in modal`,
+        );
+        await loadMonitors(true);
       } else {
         const msg =
-          res.errors?.[0]?.error ?? "Check the payload format and try again.";
+          errorSummary || "Check the payload format and try again.";
         setImportError(msg);
-        toast.error("No monitors imported", msg);
+        toast.error(
+          "No monitors imported",
+          res.errors?.[0]?.error ?? "Check the payload format and try again.",
+        );
       }
     } catch (err) {
       const msg =
@@ -887,7 +914,7 @@ function MonitorsPageContent() {
           {importError && (
             <div
               role="alert"
-              className="rounded-xl border border-[var(--status-down-border)] bg-[var(--status-down-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-down)]"
+              className="rounded-xl border border-[var(--status-down-border)] bg-[var(--status-down-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-down)] whitespace-pre-line"
             >
               {importError}
             </div>

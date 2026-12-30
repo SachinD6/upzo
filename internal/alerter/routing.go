@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/SachinD6/upzo/internal/model"
 )
@@ -96,10 +95,10 @@ func BuildPagerDutyPayload(routingKey string, ev model.AlertEvent) map[string]an
 
 // BuildOpsgenieCreatePayload builds an Alert API create body.
 func BuildOpsgenieCreatePayload(ev model.AlertEvent) map[string]any {
-	desc := nonEmpty(ev.Message, ev.ErrorMessage)
+	desc := truncate(nonEmpty(ev.Message, ev.ErrorMessage), 15000)
 	return map[string]any{
 		"message":     truncate(alertSummary(ev), 130),
-		"alias":       alertDedupKey(ev),
+		"alias":       truncate(alertDedupKey(ev), 512),
 		"description": desc,
 		"priority":    opsgeniePriority(ev.Event),
 		"source":      "upzo",
@@ -172,7 +171,7 @@ func (a *Alerter) postJSON(ctx context.Context, name, endpoint string, body []by
 	}
 	client := a.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = safeAlertHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {

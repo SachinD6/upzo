@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
@@ -123,6 +123,13 @@ function IncidentsPageContent() {
     }
   }, [searchParams, writable]);
 
+  const detailSeqRef = useRef(0);
+  const filterRef = useRef<IncidentFilter>(filter);
+
+  useEffect(() => {
+    filterRef.current = filter;
+  }, [filter]);
+
   const loadList = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
@@ -130,7 +137,17 @@ function IncidentsPageContent() {
       const list = res.incidents ?? [];
       setIncidents(list);
       setError(null);
-      setSelectedId((prev) => prev ?? list[0]?.id ?? null);
+      setSelectedId((prev) => {
+        if (prev) return prev;
+        if (filterRef.current === "active") {
+          return (
+            list.find((inc) => inc.status !== "resolved")?.id ??
+            list[0]?.id ??
+            null
+          );
+        }
+        return list[0]?.id ?? null;
+      });
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load incidents.",
@@ -140,14 +157,19 @@ function IncidentsPageContent() {
     }
   }, []);
 
-  const loadDetail = useCallback(async (id: string) => {
+  const loadDetail = useCallback(async (id: string, syncComposer = false) => {
+    const seq = ++detailSeqRef.current;
     try {
       const inc = await api.getIncident(id);
+      if (seq !== detailSeqRef.current) return;
       setSelected(inc);
-      if (inc.status === "investigating") setUpdateStatus("identified");
-      else if (inc.status === "identified") setUpdateStatus("monitoring");
-      else setUpdateStatus("resolved");
+      if (syncComposer) {
+        if (inc.status === "investigating") setUpdateStatus("identified");
+        else if (inc.status === "identified") setUpdateStatus("monitoring");
+        else setUpdateStatus("resolved");
+      }
     } catch {
+      if (seq !== detailSeqRef.current) return;
       setSelected(null);
     }
   }, []);
@@ -157,14 +179,20 @@ function IncidentsPageContent() {
   }, [loadList]);
 
   useEffect(() => {
-    if (selectedId) loadDetail(selectedId);
-    else setSelected(null);
+    if (selectedId) {
+      setUpdateMessage("");
+      void loadDetail(selectedId, true);
+    } else {
+      detailSeqRef.current++;
+      setSelected(null);
+      setUpdateMessage("");
+    }
   }, [selectedId, loadDetail]);
 
   useStreamListener((evt) => {
     if (evt.type === "incident_updated") {
       loadList(true);
-      if (selectedId) loadDetail(selectedId);
+      if (selectedId) void loadDetail(selectedId, false);
     }
   });
 

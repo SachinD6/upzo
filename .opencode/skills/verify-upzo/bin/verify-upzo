@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SKILL_DIR/../../.." && pwd)"
+
+RUN_ID="${RUN_ID:-default}"
+PROJECT="upzo-verify-$RUN_ID"
+STATE_DIR="${UPZO_VERIFY_STATE_DIR:-/tmp/upzo-verify-$RUN_ID}"
+STATE_FILE="$STATE_DIR/state.env"
+COOKIE_JAR="$STATE_DIR/api-cookies.txt"
+COMPOSE_FILE="$REPO_ROOT/docker-compose.yml"
+ARTIFACTS_DIR="${UPZO_VERIFY_ARTIFACTS_DIR:-$REPO_ROOT/.opencode/verify-artifacts/upzo/$RUN_ID}"
+
+API_PORT="${UPZO_VERIFY_API_PORT:-18080}"
+WEB_PORT="${UPZO_VERIFY_WEB_PORT:-13000}"
+API_URL="http://127.0.0.1:$API_PORT"
+WEB_URL="http://127.0.0.1:$WEB_PORT"
+ADMIN_EMAIL="${UPZO_VERIFY_ADMIN_EMAIL:-admin@upzo.verify}"
+ADMIN_PASSWORD="${UPZO_VERIFY_ADMIN_PASSWORD:-upzo-verify-pass-123}"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+compose() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
+
+load_state() {
+  [ -f "$STATE_FILE" ] || die "no run state at $STATE_FILE; run verify-upzo launch first (RUN_ID=$RUN_ID)"
+  # shellcheck disable=SC1090
+  . "$STATE_FILE"
+}
+
+worktree_fingerprint() {
+  (
+    cd "$REPO_ROOT"
+    find cmd internal migrations deploy apps/web/src \
+      apps/web/next.config.ts apps/web/package.json \
+      docker-compose.yml docker-compose.scale.yml \
+      -type f -print0 2>/dev/null |
+      sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
+  )
+}
+
+port_free() {
+  [ -z "$(ss -ltnH "( sport = :$1 )" 2>/dev/null | head -1)" ]
+}
+
+probe() {
+  local out
+  out="$(curl -sS -m 10 -w $'\n%{http_code}' "$1" 2>/dev/null || true)"
+  if [ -z "$out" ]; then
+    PROBE_CODE="000"
+    PROBE_BODY=""
+    return
+  fi
+  PROBE_CODE="${out##*$'\n'}"
+  PROBE_BODY="${out%$'\n'*}"
+}
+
+cmd_launch() {
+  if [ -f "$STATE_FILE" ]; then
+    die "run $RUN_ID already has state at $STATE_DIR; run stop first or pick another RUN_ID"
+  fi
+  if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null || true)" ]; then
+    die "compose project $PROJECT already exists; run stop first or pick another RUN_ID"
+  fi
+  port_free "$API_PORT" || die "API port $API_PORT is in use; set UPZO_VERIFY_API_PORT or stop the other run"
+  port_free "$WEB_PORT" || die "web port $WEB_PORT is in use; set UPZO_VERIFY_WEB_PORT or stop the other run"
+
+  local git_head worktree_hash
+  git_head="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  worktree_hash="$(worktree_fingerprint)"
+  mkdir -p "$STATE_DIR" "$ARTIFACTS_DIR"
+
+  say "Launching Upzo project=$PROJECT api=$API_URL web=$WEB_URL"
+  if ! (
+    cd "$REPO_ROOT"
+    API_PORT="$API_PORT" \
+      WEB_PORT="$WEB_PORT" \
+      SEED_DEMO=true \
+      TELEGRAM_POLL_ENABLED=false \
+      UPZO_ALLOW_PRIVATE_SUBSCRIBERS=false \
+      POSTGRES_USER=upzo \
+      POSTGRES_PASSWORD=upzo \
+      POSTGRES_DB=upzo \
+      APP_BASE_URL="$WEB_URL" \
+      CORS_ORIGINS="$WEB_URL" \
+      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" up --build -d --wait --wait-timeout 300
+  ); then
+    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" down -v --remove-orphans >/dev/null 2>&1 || true
+    rm -rf "$STATE_DIR"
+    die "docker compose launch failed"
+  fi
+
+  local i
+  for i in $(seq 1 60); do
+    if curl -fsS -m 2 "$API_URL/readyz" >/dev/null 2>&1 &&
+      curl -fsS -m 2 "$API_URL/api/v1/public/status/default" 2>/dev/null | grep -q 'Upzo Cloud Status' &&
+      curl -fsS -m 2 "$WEB_URL/login" 2>/dev/null | grep -q 'Upzo' &&
+      curl -fsS -m 2 "$WEB_URL/api/v1/auth/setup" 2>/dev/null | grep -q 'needs_setup'; then
+      break
+    fi
+    if [ "$i" -eq 60 ]; then
+      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" logs --tail=80 upzo web >&2 || true
+      die "stack did not become ready in 60s"
+    fi
+    sleep 1
+  done
+
+  {
+    printf 'RUN_ID=%s\n' "$RUN_ID"
+    printf 'PROJECT=%s\n' "$PROJECT"
+    printf 'API_PORT=%s\n' "$API_PORT"
+    printf 'WEB_PORT=%s\n' "$WEB_PORT"
+    printf 'API_URL=%s\n' "$API_URL"
+    printf 'WEB_URL=%s\n' "$WEB_URL"
+    printf 'COMPOSE_FILE=%s\n' "$COMPOSE_FILE"
+    printf 'ARTIFACTS_DIR=%s\n' "$ARTIFACTS_DIR"
+    printf 'GIT_HEAD=%s\n' "$git_head"
+    printf 'WORKTREE_HASH=%s\n' "$worktree_hash"
+    printf 'ADMIN_EMAIL=%s\n' "$ADMIN_EMAIL"
+    printf 'ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
+  } > "$STATE_FILE"
+
+  say "launch OK"
+  say "  API: $API_URL"
+  say "  Web: $WEB_URL"
+  say "  State: $STATE_FILE"
+  say "  Artifacts: $ARTIFACTS_DIR"
+  say "Next: verify-upzo doctor; then run features/auth.md auth-setup once on this fresh run."
+}
+
+cmd_doctor() {
+  load_state
+  local failed=0
+  pass() { say "PASS $*"; }
+  fail() { say "FAIL $*" >&2; failed=$((failed + 1)); }
+
+  local current_head current_hash
+  current_head="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  current_hash="$(worktree_fingerprint)"
+  if [ "$current_head" = "$GIT_HEAD" ]; then
+    pass "git HEAD matches launch (${GIT_HEAD:0:12})"
+  else
+    fail "git HEAD $current_head differs from launch $GIT_HEAD; relaunch"
+  fi
+  if [ "$current_hash" = "$WORKTREE_HASH" ]; then
+    pass "source tree matches launch build"
+  else
+    fail "source tree changed since launch; relaunch to test the current checkout"
+  fi
+
+  local svc cid state health
+  for svc in postgres upzo web; do
+    cid="$(compose ps -q "$svc" 2>/dev/null | head -1 || true)"
+    if [ -z "$cid" ]; then
+      fail "container $svc missing for project $PROJECT"
+      continue
+    fi
+    state="$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null || echo unknown)"
+    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null || echo unknown)"
+    if [ "$state" = "running" ] && { [ "$health" = "healthy" ] || [ "$health" = "none" ]; }; then
+      pass "container $svc running ($health)"
+    else
+      fail "container $svc not healthy (state=$state health=$health)"
+    fi
+  done
+
+  local api_pub web_pub
+  api_pub="$(compose port upzo 8080 2>/dev/null | head -1 || true)"
+  web_pub="$(compose port web 3000 2>/dev/null | head -1 || true)"
+  case "$api_pub" in
+    *":$API_PORT") pass "API port $API_PORT owned by project $PROJECT" ;;
+    *) fail "API port mismatch (expected $API_PORT, compose maps ${api_pub:-none})" ;;
+  esac
+  case "$web_pub" in
+    *":$WEB_PORT") pass "web port $WEB_PORT owned by project $PROJECT" ;;
+    *) fail "web port mismatch (expected $WEB_PORT, compose maps ${web_pub:-none})" ;;
+  esac
+
+  local local_migs db_migs
+  local_migs="$(find "$REPO_ROOT/migrations" -maxdepth 1 -name '*.sql' | wc -l | tr -d ' ')"
+  db_migs="$(compose exec -T postgres psql -U upzo -d upzo -tAc 'SELECT count(*) FROM schema_migrations' 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ -n "$db_migs" ] && [ "$db_migs" = "$local_migs" ]; then
+    pass "migrations applied ($db_migs/$local_migs)"
+  else
+    fail "migration count mismatch (db=${db_migs:-none} local=$local_migs)"
+  fi
+
+  probe "$API_URL/healthz"
+  if [ "$PROBE_CODE" = "200" ] && printf '%s' "$PROBE_BODY" | tr -d ' \n' | grep -q '"status":"ok"'; then
+    if printf '%s' "$PROBE_BODY" | tr -d ' \n' | grep -q '"role":"all"' &&
+      printf '%s' "$PROBE_BODY" | tr -d ' \n' | grep -q '"queue":"postgres"'; then
+      pass "API /healthz 200 (role=all, queue=postgres)"
+    else
+      fail "API /healthz unexpected payload: $PROBE_BODY"
+    fi
+  else
+    fail "API /healthz failed (http=$PROBE_CODE)"
+  fi
+
+  probe "$API_URL/readyz"
+  if [ "$PROBE_CODE" = "200" ]; then
+    pass "API /readyz 200"
+  else
+    fail "API /readyz failed (http=$PROBE_CODE)"
+  fi
+
+  probe "$API_URL/api/v1/public/status/default"
+  if [ "$PROBE_CODE" = "200" ] && printf '%s' "$PROBE_BODY" | grep -q 'Upzo Cloud Status'; then
+    pass "seeded public status page /status/default present"
+  else
+    fail "seeded public status page missing (http=$PROBE_CODE)"
+  fi
+
+  probe "$WEB_URL/login"
+  if [ "$PROBE_CODE" = "200" ] && printf '%s' "$PROBE_BODY" | grep -q 'Upzo'; then
+    pass "web /login 200"
+  else
+    fail "web /login failed (http=$PROBE_CODE)"
+  fi
+
+  probe "$WEB_URL/api/v1/auth/setup"
+  if [ "$PROBE_CODE" = "200" ] && printf '%s' "$PROBE_BODY" | grep -q 'needs_setup'; then
+    pass "web API proxy reachable (/api/v1/auth/setup)"
+  else
+    fail "web API proxy failed (http=$PROBE_CODE)"
+  fi
+
+  if [ "$failed" -gt 0 ]; then
+    say "doctor: FAILED ($failed checks)"
+    return 1
+  fi
+  say "doctor: OK (RUN_ID=$RUN_ID project=$PROJECT)"
+}
+
+cmd_login() {
+  load_state
+  local email="$ADMIN_EMAIL" password="$ADMIN_PASSWORD"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --email) email="${2:-}"; shift 2 ;;
+      --password) password="${2:-}"; shift 2 ;;
+      *) die "unknown login argument: $1" ;;
+    esac
+  done
+  mkdir -p "$STATE_DIR"
+  local payload out code body
+  payload="$(printf '{"email":"%s","password":"%s"}' "$email" "$password")"
+  out="$(curl -sS -m 15 -w $'\n%{http_code}' -c "$COOKIE_JAR" -X POST \
+    "$API_URL/api/v1/auth/login" -H 'Content-Type: application/json' \
+    --data "$payload" 2>/dev/null || true)"
+  code="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  printf '%s\n' "$body"
+  echo "HTTP $code" >&2
+  if [ "$code" != "200" ]; then
+    die "login failed (http=$code); create the admin via features/auth.md auth-setup first"
+  fi
+}
+
+cmd_api() {
+  load_state
+  [ $# -ge 2 ] || die "usage: verify-upzo api <METHOD> <PATH> [--data <json>] [--out <file>] [--headers <file>] [--header 'K: V']"
+  local method="${1^^}" path="$2"
+  shift 2
+  local data="" out="" headers_out=""
+  local -a extra_args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --data) data="${2:-}"; shift 2 ;;
+      --out) out="${2:-}"; shift 2 ;;
+      --headers) headers_out="${2:-}"; shift 2 ;;
+      --header) extra_args+=(-H "${2:-}"); shift 2 ;;
+      *) die "unknown api argument: $1" ;;
+    esac
+  done
+  local -a args=(-sS -m 30 -X "$method" -H 'Accept: application/json')
+  if [ -f "$COOKIE_JAR" ]; then args+=(-b "$COOKIE_JAR"); fi
+  if [ -n "$data" ]; then args+=(-H 'Content-Type: application/json' --data "$data"); fi
+  if [ ${#extra_args[@]} -gt 0 ]; then args+=("${extra_args[@]}"); fi
+  local tmp hdr code
+  tmp="$(mktemp)"
+  hdr="$(mktemp)"
+  code="$(curl "${args[@]}" -D "$hdr" -o "$tmp" -w '%{http_code}' "$API_URL$path" 2>/dev/null)" || {
+    rm -f "$tmp" "$hdr"
+    die "request failed: $method $path"
+  }
+  if [ -n "$out" ]; then
+    case "$out" in /*) ;; *) out="$REPO_ROOT/$out" ;; esac
+    mkdir -p "$(dirname "$out")"
+    cp "$tmp" "$out"
+  fi
+  if [ -n "$headers_out" ]; then
+    case "$headers_out" in /*) ;; *) headers_out="$REPO_ROOT/$headers_out" ;; esac
+    mkdir -p "$(dirname "$headers_out")"
+    cp "$hdr" "$headers_out"
+  fi
+  cat "$tmp"
+  printf '\n'
+  echo "HTTP $code" >&2
+  rm -f "$tmp" "$hdr"
+  case "$code" in
+    2*|304) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd_stop() {
+  if [ -f "$STATE_FILE" ]; then load_state; fi
+  if [ -d "$STATE_DIR" ] && [ -f "$STATE_DIR/browser.json" ]; then
+    UPZO_VERIFY_STATE_DIR="$STATE_DIR" node "$SCRIPT_DIR/upzo-browser.mjs" close >/dev/null 2>&1 || true
+  fi
+  say "Stopping compose project $PROJECT"
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  rm -rf "$STATE_DIR"
+  say "stop OK (project $PROJECT removed; artifacts preserved at $ARTIFACTS_DIR)"
+}
+
+cmd_browser() {
+  [ -f "$STATE_FILE" ] || die "no run state at $STATE_FILE; run verify-upzo launch first (RUN_ID=$RUN_ID)"
+  UPZO_VERIFY_STATE_DIR="$STATE_DIR" UPZO_REPO_ROOT="$REPO_ROOT" exec node "$SCRIPT_DIR/upzo-browser.mjs" "$@"
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  launch) cmd_launch "$@" ;;
+  doctor) cmd_doctor "$@" ;;
+  login) cmd_login "$@" ;;
+  api) cmd_api "$@" ;;
+  browser) cmd_browser "$@" ;;
+  artifacts) say "$ARTIFACTS_DIR" ;;
+  stop) cmd_stop "$@" ;;
+  *)
+    cat >&2 <<'EOF'
+usage: verify-upzo <command> [args]
+  launch                      build and start an isolated seeded stack
+  doctor                      read-only health/compatibility check
+  login [--email --password]  log in for API commands (defaults to verify admin)
+  api METHOD PATH [--data JSON] [--out FILE] [--headers FILE] [--header 'K: V']
+  browser <command> ...       drive persistent headless Chrome
+  artifacts                   print the artifact directory for RUN_ID
+  stop                        remove containers, volumes, browser, scratch state
+EOF
+    exit 2
+    ;;
+esac

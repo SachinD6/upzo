@@ -55,7 +55,7 @@ export default function LoginPage() {
     setSubmitting(true);
     try {
       if (pendingToken) {
-        const cleanCode = code.trim();
+        const cleanCode = code.replace(/[\s-]+/g, "").slice(0, 6);
         if (!cleanCode) {
           setError("Enter the 6-digit code from your authenticator app.");
           setSubmitting(false);
@@ -149,12 +149,11 @@ export default function LoginPage() {
                   <Input
                     inputMode="numeric"
                     autoComplete="one-time-code"
-                    maxLength={6}
                     placeholder="000000"
                     className="h-11 font-mono text-lg tracking-[0.3em] text-center"
                     value={code}
                     onChange={(e) =>
-                      setCode(e.target.value.replace(/\s+/g, ""))
+                      setCode(e.target.value.replace(/[\s-]+/g, "").slice(0, 6))
                     }
                     autoFocus
                   />

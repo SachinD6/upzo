@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -174,7 +175,9 @@ func main() {
 		evalEngine = consensus.NewEngine(pool, q)
 		evalEngine.AppBaseURL = cfg.AppBaseURL
 		evalEngine.Logger = logger
+		evalEngine.SetContext(ctx)
 	}
+	var apiSrvPtr atomic.Pointer[api.Server]
 
 	var fatalErrCh = make(chan error, 8)
 	// roleWG tracks every background role goroutine so shutdown can wait
@@ -254,6 +257,10 @@ func main() {
 					return
 				}
 				if tr.Changed {
+					if s := apiSrvPtr.Load(); s != nil {
+						s.BadgeCache().Invalidate("")
+						s.StatusCache().Invalidate("")
+					}
 					broadcastEvent(rCtx, "monitor_status", tr)
 				}
 				if tr.IncidentID != uuid.Nil {
@@ -271,7 +278,17 @@ func main() {
 		if cfg.HasRole("alerter") {
 			runRole("alerter", func() error { return al.Run(ctx) })
 			if cfg.TelegramPollEnabled {
-				runBackground(func() { runTelegramPollers(ctx, pool, st, cfg.AppBaseURL, logger) })
+				onInc := func(inc model.Incident) {
+					if s := apiSrvPtr.Load(); s != nil {
+						s.StatusCache().Invalidate("")
+					}
+					if cfg.Role == "all" {
+						hub.Publish("incident_updated", inc)
+					} else {
+						notifyEvent(ctx, pool, "incident_updated", inc)
+					}
+				}
+				runBackground(func() { runTelegramPollers(ctx, pool, st, cfg.AppBaseURL, logger, onInc) })
 			}
 		}
 	}
@@ -298,6 +315,7 @@ func main() {
 			ResultPublisher: q,
 			Logger:          logger,
 		})
+		apiSrvPtr.Store(srv)
 		handler = srv.Handler()
 	} else {
 		// Lightweight health + Prometheus metrics server so Docker healthchecks
@@ -339,9 +357,10 @@ func main() {
 
 	<-ctx.Done()
 	logger.Info("shutting down gracefully")
-	// Ordered shutdown: stop accepting HTTP first, then wait (up to 15s)
-	// for tracked role goroutines to drain in-flight batches. Only after
-	// that do the deferred closes run (hub, then queue, then pool).
+	// Ordered shutdown within Docker's 30s stop_grace_period: stop accepting
+	// HTTP first (up to 10s), wait for tracked role goroutines to drain
+	// in-flight batches (up to 12s), then drain consensus subscriber fan-out
+	// (up to 5s). Only after that do deferred closes run (hub, queue, pool).
 	sCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	_ = httpSrv.Shutdown(sCtx)
 	cancel()
@@ -354,8 +373,16 @@ func main() {
 	select {
 	case <-rolesDone:
 		logger.Info("all background roles stopped")
-	case <-time.After(15 * time.Second):
+	case <-time.After(12 * time.Second):
 		logger.Error("timed out waiting for background roles to stop; closing queue and pool anyway")
+	}
+
+	if evalEngine != nil {
+		engCtx, engCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := evalEngine.Shutdown(engCtx); err != nil {
+			logger.Warn("consensus subscriber shutdown timed out", "err", err)
+		}
+		engCancel()
 	}
 
 	select {
@@ -493,12 +520,13 @@ func listenEvents(ctx context.Context, dsn string, hub *events.Hub, logger *slog
 	}
 }
 
-func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store, appBaseURL string, logger *slog.Logger) {
+func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store, appBaseURL string, logger *slog.Logger, onIncidentUpdate func(model.Incident)) {
 	type pollerEntry struct {
 		cancel context.CancelFunc
 	}
 	active := make(map[string]pollerEntry)
 	stopped := make(chan string, 16)
+	var pollerWG sync.WaitGroup
 
 	syncPollers := func() {
 		channels, err := st.ListChannels(ctx, false)
@@ -536,7 +564,10 @@ func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store
 			p := alerter.NewTelegramPoller(pool, tok)
 			p.AppBaseURL = appBaseURL
 			p.Logger = logger
+			p.OnIncidentUpdate = onIncidentUpdate
+			pollerWG.Add(1)
 			go func(token string) {
+				defer pollerWG.Done()
 				defer func() { stopped <- token }()
 				if err := p.Run(pCtx); err != nil && pCtx.Err() == nil {
 					logger.Warn("telegram poller stopped", "err", err)
@@ -553,6 +584,7 @@ func runTelegramPollers(ctx context.Context, pool *pgxpool.Pool, st *store.Store
 		for _, entry := range active {
 			entry.cancel()
 		}
+		pollerWG.Wait()
 	}()
 	for {
 		select {

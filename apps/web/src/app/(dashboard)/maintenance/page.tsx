@@ -31,6 +31,9 @@ import type { MaintenanceWindow, Monitor } from "@/lib/types";
 type MaintenanceFilter = "upcoming" | "past" | "all";
 
 function getWindowPhase(w: MaintenanceWindow): "active" | "upcoming" | "past" {
+  if (w.recurrence === "daily" || w.recurrence === "weekly") {
+    return w.active ? "active" : "upcoming";
+  }
   const now = Date.now();
   const start = new Date(w.starts_at).getTime();
   const end = new Date(w.ends_at).getTime();

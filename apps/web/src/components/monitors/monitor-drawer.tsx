@@ -396,6 +396,7 @@ export function MonitorDrawer({
         type === "heartbeat"
           ? Math.max(0, parseInt(heartbeatGraceSec, 10) || 0)
           : undefined,
+      ...(isEditing && monitor ? { paused: monitor.paused } : {}),
       tags: tagsInput
         .split(",")
         .map((t) => t.trim())
@@ -583,8 +584,8 @@ export function MonitorDrawer({
           </Field>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <Field label="Check interval (sec)" hint="Min 5s">
-              <div className="space-y-1.5">
+            <div className="space-y-1.5">
+              <Field label="Check interval (sec)" hint="Min 5s">
                 <Input
                   type="number"
                   min={5}
@@ -592,29 +593,30 @@ export function MonitorDrawer({
                   value={intervalSec}
                   onChange={(e) => setIntervalSec(e.target.value)}
                 />
-                <div className="flex items-center gap-1">
-                  {INTERVAL_PRESETS.map((preset) => (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      onClick={() => setIntervalSec(preset.value)}
-                      className={cn(
-                        "rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors cursor-pointer",
-                        intervalSec === preset.value
-                          ? "border-ink bg-ink text-canvas"
-                          : "border-border bg-subtle/60 text-secondary hover:border-border-strong hover:text-ink",
-                      )}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
+              </Field>
+              <div className="flex items-center gap-1" role="group" aria-label="Interval presets">
+                {INTERVAL_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setIntervalSec(preset.value)}
+                    className={cn(
+                      "rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition-colors cursor-pointer",
+                      intervalSec === preset.value
+                        ? "border-ink bg-ink text-canvas"
+                        : "border-border bg-subtle/60 text-secondary hover:border-border-strong hover:text-ink",
+                    )}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
               </div>
-            </Field>
-            <Field label="Timeout (ms)" hint="Min 500ms">
+            </div>
+            <Field label="Timeout (ms)" hint="500–60000ms">
               <Input
                 type="number"
                 min={500}
+                max={60000}
                 step={500}
                 className="font-mono text-xs"
                 value={timeoutMs}

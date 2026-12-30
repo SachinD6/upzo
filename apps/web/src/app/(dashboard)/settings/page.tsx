@@ -653,11 +653,14 @@ export default function SettingsPage() {
                       <Input
                         inputMode="numeric"
                         autoComplete="one-time-code"
-                        maxLength={6}
                         placeholder="000000"
                         className="font-mono text-sm tracking-[0.28em] max-w-[200px]"
                         value={totpCode}
-                        onChange={(e) => setTotpCode(e.target.value)}
+                        onChange={(e) =>
+                          setTotpCode(
+                            e.target.value.replace(/[\s-]+/g, "").slice(0, 6),
+                          )
+                        }
                       />
                     </Field>
                     <Button
@@ -755,11 +758,14 @@ export default function SettingsPage() {
                       <Input
                         inputMode="numeric"
                         autoComplete="one-time-code"
-                        maxLength={6}
                         placeholder="123456"
                         className="h-10 max-w-[220px] font-mono text-base tracking-[0.3em] text-center"
                         value={totpCode}
-                        onChange={(e) => setTotpCode(e.target.value)}
+                        onChange={(e) =>
+                          setTotpCode(
+                            e.target.value.replace(/[\s-]+/g, "").slice(0, 6),
+                          )
+                        }
                         autoFocus
                       />
                     </Field>

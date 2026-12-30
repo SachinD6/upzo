@@ -91,6 +91,7 @@ type UserWithHash struct {
 	PasswordHash      string
 	TOTPSecret        string `json:"-"`
 	TOTPPendingSecret string `json:"-"`
+	TOTPLastStep      int64  `json:"-"`
 }
 
 // MonitorFilter defines query filters for listing monitors.
@@ -284,8 +285,23 @@ func (s *Store) DeleteUser(ctx context.Context, id uuid.UUID) error {
 		return mapErr(err)
 	}
 	if role == "admin" {
-		var admins int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
+		// Lock all admin rows in stable order so concurrent DeleteUser calls
+		// for different admins cannot both observe COUNT(*) == 2 and delete both.
+		rows, err := tx.Query(ctx, `SELECT id FROM users WHERE role = 'admin' ORDER BY id FOR UPDATE`)
+		if err != nil {
+			return err
+		}
+		admins := 0
+		for rows.Next() {
+			var adminID uuid.UUID
+			if err := rows.Scan(&adminID); err != nil {
+				rows.Close()
+				return err
+			}
+			admins++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return err
 		}
 		if admins <= 1 {
@@ -301,9 +317,9 @@ func (s *Store) DeleteUser(ctx context.Context, id uuid.UUID) error {
 func (s *Store) GetUserAuthByID(ctx context.Context, id uuid.UUID) (UserWithHash, error) {
 	var u UserWithHash
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, name, role, totp_enabled, password_hash, totp_secret, totp_pending_secret, created_at
+		SELECT id, email, name, role, totp_enabled, password_hash, totp_secret, totp_pending_secret, totp_last_step, created_at
 		FROM users WHERE id = $1
-	`, id).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.CreatedAt)
+	`, id).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.TOTPLastStep, &u.CreatedAt)
 	if err != nil {
 		return UserWithHash{}, mapErr(err)
 	}
@@ -321,29 +337,54 @@ func (s *Store) SetTOTPPendingSecret(ctx context.Context, userID uuid.UUID, secr
 	return nil
 }
 
-func (s *Store) EnableTOTP(ctx context.Context, userID uuid.UUID) error {
-	ct, err := s.pool.Exec(ctx, `
-		UPDATE users SET totp_enabled = true, totp_secret = totp_pending_secret, totp_pending_secret = ''
+func (s *Store) EnableTOTP(ctx context.Context, userID uuid.UUID, initialStep int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	ct, err := tx.Exec(ctx, `
+		UPDATE users
+		SET totp_enabled = true, totp_secret = totp_pending_secret, totp_pending_secret = '', totp_last_step = $2
 		WHERE id = $1 AND totp_pending_secret <> ''
-	`, userID)
+	`, userID, initialStep)
 	if err != nil {
 		return err
 	}
 	if ct.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.Exec(ctx, `DELETE FROM two_fa_pending_logins WHERE user_id = $1`, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) DisableTOTP(ctx context.Context, userID uuid.UUID) error {
 	_, err := s.pool.Exec(ctx, `
-		UPDATE users SET totp_enabled = false, totp_secret = '', totp_pending_secret = ''
+		UPDATE users SET totp_enabled = false, totp_secret = '', totp_pending_secret = '', totp_last_step = 0
 		WHERE id = $1
 	`, userID)
 	return err
 }
 
+// ConsumeTOTPStep atomically records step if it is strictly greater than the
+// previously accepted step, preventing TOTP code replay within the drift window.
+func (s *Store) ConsumeTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error) {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE users SET totp_last_step = $2
+		WHERE id = $1 AND totp_last_step < $2
+	`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() == 1, nil
+}
+
 func (s *Store) CreatePendingLogin(ctx context.Context, tokenHash []byte, userID uuid.UUID, expiresAt time.Time) error {
+	// Opportunistically prune expired pending login rows.
+	_, _ = s.pool.Exec(ctx, `DELETE FROM two_fa_pending_logins WHERE expires_at <= now()`)
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO two_fa_pending_logins (token_hash, user_id, expires_at)
 		VALUES ($1, $2, $3)
@@ -354,15 +395,79 @@ func (s *Store) CreatePendingLogin(ctx context.Context, tokenHash []byte, userID
 func (s *Store) GetPendingLoginUser(ctx context.Context, tokenHash []byte) (UserWithHash, error) {
 	var u UserWithHash
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.id, u.email, u.name, u.role, u.totp_enabled, u.password_hash, u.totp_secret, u.totp_pending_secret, u.created_at
+		SELECT u.id, u.email, u.name, u.role, u.totp_enabled, u.password_hash, u.totp_secret, u.totp_pending_secret, u.totp_last_step, u.created_at
 		FROM two_fa_pending_logins p
 		JOIN users u ON u.id = p.user_id
-		WHERE p.token_hash = $1 AND p.expires_at > now()
-	`, tokenHash).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.CreatedAt)
+		WHERE p.token_hash = $1 AND p.expires_at > now() AND p.attempts < 5
+	`, tokenHash).Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.TOTPLastStep, &u.CreatedAt)
 	if err != nil {
 		return UserWithHash{}, mapErr(err)
 	}
 	return u, nil
+}
+
+// RecordFailedPendingLogin increments the failure counter and deletes the
+// pending login once maxAttempts is reached.
+func (s *Store) RecordFailedPendingLogin(ctx context.Context, tokenHash []byte, maxAttempts int) error {
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	var attempts int
+	err := s.pool.QueryRow(ctx, `
+		UPDATE two_fa_pending_logins
+		SET attempts = attempts + 1
+		WHERE token_hash = $1
+		RETURNING attempts
+	`, tokenHash).Scan(&attempts)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if attempts >= maxAttempts {
+		_, _ = s.pool.Exec(ctx, `DELETE FROM two_fa_pending_logins WHERE token_hash = $1`, tokenHash)
+	}
+	return nil
+}
+
+// ConsumePendingLogin atomically deletes the pending login token and advances
+// totp_last_step in one transaction so concurrent requests cannot reuse a token
+// or replay a code.
+func (s *Store) ConsumePendingLogin(ctx context.Context, tokenHash []byte, userID uuid.UUID, step int64) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var deletedUser uuid.UUID
+	err = tx.QueryRow(ctx, `
+		DELETE FROM two_fa_pending_logins
+		WHERE token_hash = $1 AND user_id = $2 AND expires_at > now() AND attempts < 5
+		RETURNING user_id
+	`, tokenHash, userID).Scan(&deletedUser)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	ct, err := tx.Exec(ctx, `
+		UPDATE users SET totp_last_step = $2
+		WHERE id = $1 AND totp_last_step < $2
+	`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	if ct.RowsAffected() == 0 {
+		return false, nil
+	}
+	_, _ = tx.Exec(ctx, `DELETE FROM two_fa_pending_logins WHERE user_id = $1`, userID)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) DeletePendingLoginsForUser(ctx context.Context, userID uuid.UUID) error {
@@ -373,11 +478,11 @@ func (s *Store) DeletePendingLoginsForUser(ctx context.Context, userID uuid.UUID
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (UserWithHash, error) {
 	var u UserWithHash
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, name, role, totp_enabled, password_hash, totp_secret, totp_pending_secret, created_at
+		SELECT id, email, name, role, totp_enabled, password_hash, totp_secret, totp_pending_secret, totp_last_step, created_at
 		FROM users
 		WHERE email = LOWER($1)
 	`, strings.TrimSpace(email)).
-		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.CreatedAt)
+		Scan(&u.ID, &u.Email, &u.Name, &u.Role, &u.TOTPEnabled, &u.PasswordHash, &u.TOTPSecret, &u.TOTPPendingSecret, &u.TOTPLastStep, &u.CreatedAt)
 	if err != nil {
 		return UserWithHash{}, mapErr(err)
 	}
@@ -1944,8 +2049,8 @@ func (s *Store) ListMaintenanceWindows(ctx context.Context) ([]model.Maintenance
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, title, message, monitor_ids, starts_at, ends_at, recurrence, created_at
 		FROM maintenance_windows
-		ORDER BY starts_at DESC
-		LIMIT 100
+		ORDER BY (recurrence <> '') DESC, starts_at DESC
+		LIMIT 500
 	`)
 	if err != nil {
 		return nil, err
@@ -2039,13 +2144,23 @@ var secretConfigKeys = map[string]bool{
 	"token":           true,
 	"webhook_url":     true,
 	"url":             true,
+	"api_url":         true,
+	"api_base":        true,
 	"secret":          true,
+	"signing_secret":  true,
 	"password":        true,
 	"smtp_pass":       true,
 	"api_key":         true,
 	"routing_key":     true,
 	"integration_key": true,
 	"genie_key":       true,
+}
+
+var channelEndpointKeys = map[string]bool{
+	"webhook_url": true,
+	"url":         true,
+	"api_url":     true,
+	"api_base":    true,
 }
 
 const redactedPlaceholder = "••••••••"
@@ -2083,9 +2198,33 @@ func mergeChannelConfig(existingRaw, incomingRaw json.RawMessage) json.RawMessag
 	if existing == nil {
 		existing = map[string]any{}
 	}
+	// If any destination URL changes to a different non-empty value, do NOT
+	// carry over existing credentials (prevents exfiltrating stored secrets
+	// by pointing an admin-created channel at an attacker-controlled host).
+	endpointChanged := false
 	for k, v := range incoming {
-		if secretConfigKeys[strings.ToLower(k)] {
+		lk := strings.ToLower(k)
+		if !channelEndpointKeys[lk] {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok || s == "" || s == redactedPlaceholder {
+			continue
+		}
+		prev, has := existing[k].(string)
+		if !has || strings.TrimSpace(prev) != strings.TrimSpace(s) {
+			endpointChanged = true
+			break
+		}
+	}
+	for k, v := range incoming {
+		lk := strings.ToLower(k)
+		if secretConfigKeys[lk] {
 			if s, ok := v.(string); ok && (s == "" || s == redactedPlaceholder) {
+				if endpointChanged && !channelEndpointKeys[lk] {
+					delete(incoming, k)
+					continue
+				}
 				if prev, has := existing[k]; has {
 					incoming[k] = prev
 				}

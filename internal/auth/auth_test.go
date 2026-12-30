@@ -178,3 +178,38 @@ func TestCookieAndBearerHelpers(t *testing.T) {
 		t.Fatalf("expected cleared cookie, got %+v", cleared)
 	}
 }
+
+func TestVerifyTOTPStepAndSecretEncryption(t *testing.T) {
+	const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	at := time.Date(1970, 1, 1, 0, 0, 59, 0, time.UTC)
+	step, ok := VerifyTOTPStep(secret, "287 082", at)
+	if !ok || step != 1 {
+		t.Fatalf("expected step=1 ok=true, got step=%d ok=%v", step, ok)
+	}
+
+	// Without key: plaintext passthrough.
+	t.Setenv(totpEncEnvVar, "")
+	plain, err := EncryptTOTPSecret(secret)
+	if err != nil || plain != secret {
+		t.Fatalf("expected plaintext without key, got %q err=%v", plain, err)
+	}
+
+	// With key: AES-256-GCM envelope with prefix.
+	t.Setenv(totpEncEnvVar, "super-secret-test-key-material")
+	enc, err := EncryptTOTPSecret(secret)
+	if err != nil {
+		t.Fatalf("EncryptTOTPSecret: %v", err)
+	}
+	if !strings.HasPrefix(enc, totpEncPrefix) || enc == secret {
+		t.Fatalf("expected encrypted envelope, got %q", enc)
+	}
+	dec, err := DecryptTOTPSecret(enc)
+	if err != nil || dec != secret {
+		t.Fatalf("DecryptTOTPSecret got %q err=%v", dec, err)
+	}
+	// Wrong key must fail decryption.
+	t.Setenv(totpEncEnvVar, "wrong-key-material")
+	if _, err := DecryptTOTPSecret(enc); err == nil {
+		t.Fatal("expected decryption failure with wrong key")
+	}
+}

@@ -33,7 +33,7 @@ services:
       context: .
       dockerfile: deploy/Dockerfile.backend
     restart: unless-stopped
-    stop_grace_period: 20s
+    stop_grace_period: 30s
     # Raw ICMP ping needs NET_RAW; without it the probe falls back to unprivileged UDP ping.
     cap_add:
       - NET_RAW

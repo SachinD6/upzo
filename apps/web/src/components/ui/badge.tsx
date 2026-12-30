@@ -11,14 +11,14 @@ export type BadgeVariant =
 
 const badgeVariants: Record<BadgeVariant, string> = {
   neutral: "bg-subtle text-secondary border-border",
-  up: "bg-[var(--status-up-soft)] text-[var(--status-up)] border-[var(--status-up-border)]",
+  up: "bg-[var(--status-up-soft)] text-[var(--status-up-text)] border-[var(--status-up-border)]",
   degraded:
-    "bg-[var(--status-degraded-soft)] text-[var(--status-degraded)] border-[var(--status-degraded-border)]",
-  down: "bg-[var(--status-down-soft)] text-[var(--status-down)] border-[var(--status-down-border)]",
+    "bg-[var(--status-degraded-soft)] text-[var(--status-degraded-text)] border-[var(--status-degraded-border)]",
+  down: "bg-[var(--status-down-soft)] text-[var(--status-down-text)] border-[var(--status-down-border)]",
   maintenance:
-    "bg-[var(--status-maintenance-soft)] text-[var(--status-maintenance)] border-[var(--status-maintenance-border)]",
+    "bg-[var(--status-maintenance-soft)] text-[var(--status-maintenance-text)] border-[var(--status-maintenance-border)]",
   paused:
-    "bg-[var(--status-paused-soft)] text-[var(--status-paused)] border-[var(--status-paused-border)]",
+    "bg-[var(--status-paused-soft)] text-[var(--status-paused-text)] border-[var(--status-paused-border)]",
 };
 
 const dotVariants: Record<BadgeVariant, string> = {

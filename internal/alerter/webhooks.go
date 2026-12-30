@@ -72,7 +72,7 @@ func (a *Alerter) sendWebhook(ctx context.Context, typ model.ChannelType, raw js
 
 	client := a.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = safeAlertHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {

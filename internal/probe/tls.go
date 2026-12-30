@@ -15,7 +15,7 @@ func (r *Runner) runTLS(ctx context.Context, task model.CheckTask, res *model.Ch
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	host, port := splitHostPortDefault(stripScheme(task.Target), "443")
+	host, port := splitHostPortDefault(stripSchemeHostPort(task.Target), "443")
 	addr := net.JoinHostPort(host, port)
 
 	start := time.Now()
