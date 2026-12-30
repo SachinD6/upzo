@@ -11,12 +11,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/SachinD6/upzo/internal/model"
 )
+
+type redirectCustomHeadersKey struct{}
 
 type failureMeta struct {
 	Error       string     `json:"error,omitempty"`
@@ -31,8 +34,63 @@ type failureMeta struct {
 	Records     []string   `json:"records,omitempty"`
 }
 
+type clientKey struct {
+	verifyTLS       bool
+	followRedirects bool
+}
+
 type transportPool struct {
-	m sync.Map // map[bool]*http.Transport
+	m       sync.Map // map[bool]*http.Transport
+	clients sync.Map // map[clientKey]*http.Client
+}
+
+func noRedirectPolicy(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func followRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	if !sameOrigin(via[0].URL, req.URL) || !sameOrigin(via[len(via)-1].URL, req.URL) {
+		for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key"} {
+			req.Header.Del(h)
+		}
+		if custom, ok := req.Context().Value(redirectCustomHeadersKey{}).([]string); ok {
+			for _, h := range custom {
+				req.Header.Del(h)
+			}
+		}
+	}
+	return nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(originHostPort(a), originHostPort(b))
+}
+
+func originHostPort(u *url.URL) string {
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port != "" {
+		return net.JoinHostPort(strings.ToLower(host), port)
+	}
+	return strings.ToLower(host)
 }
 
 func (p *transportPool) get(verifyTLS bool) *http.Transport {
@@ -45,9 +103,10 @@ func (p *transportPool) get(verifyTLS bool) *http.Transport {
 			Timeout:   checkTimeoutDefault,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   32,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          2048,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       128,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   checkTimeoutDefault,
 		ExpectContinueTimeout: time.Second,
@@ -63,6 +122,32 @@ func (p *transportPool) get(verifyTLS bool) *http.Transport {
 	return actual.(*http.Transport)
 }
 
+func (p *transportPool) client(verifyTLS, followRedirects bool) *http.Client {
+	key := clientKey{verifyTLS: verifyTLS, followRedirects: followRedirects}
+	if v, ok := p.clients.Load(key); ok {
+		return v.(*http.Client)
+	}
+	redirectFn := noRedirectPolicy
+	if followRedirects {
+		redirectFn = followRedirectPolicy
+	}
+	c := &http.Client{
+		Transport:     p.get(verifyTLS),
+		CheckRedirect: redirectFn,
+	}
+	actual, _ := p.clients.LoadOrStore(key, c)
+	return actual.(*http.Client)
+}
+
+func (p *transportPool) closeIdle() {
+	p.m.Range(func(_, v any) bool {
+		if tr, ok := v.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+		return true
+	})
+}
+
 const checkTimeoutDefault = defaultTimeout
 
 func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.CheckResult) {
@@ -72,6 +157,7 @@ func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.C
 
 	start := time.Now()
 	var (
+		traceMu                          sync.Mutex
 		dnsStart, connectStart, tlsStart time.Time
 		dnsDur, connectDur, tlsDur       time.Duration
 		firstByte                        time.Time
@@ -80,46 +166,69 @@ func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.C
 	)
 	trace := &httptrace.ClientTrace{
 		DNSStart: func(httptrace.DNSStartInfo) {
+			traceMu.Lock()
 			dnsStart = time.Now()
+			traceMu.Unlock()
 		},
 		DNSDone: func(httptrace.DNSDoneInfo) {
+			traceMu.Lock()
 			if !dnsStart.IsZero() {
 				dnsDur += time.Since(dnsStart)
 				dnsStart = time.Time{}
 			}
+			traceMu.Unlock()
 		},
 		ConnectStart: func(_, _ string) {
+			traceMu.Lock()
 			connectStart = time.Now()
+			traceMu.Unlock()
 		},
 		ConnectDone: func(_, _ string, _ error) {
+			traceMu.Lock()
 			if !connectStart.IsZero() {
 				connectDur += time.Since(connectStart)
 				connectStart = time.Time{}
 			}
+			traceMu.Unlock()
 		},
 		TLSHandshakeStart: func() {
+			traceMu.Lock()
 			tlsStart = time.Now()
+			traceMu.Unlock()
 		},
 		TLSHandshakeDone: func(state tls.ConnectionState, _ error) {
+			traceMu.Lock()
 			if !tlsStart.IsZero() {
 				tlsDur += time.Since(tlsStart)
 				tlsStart = time.Time{}
 			}
 			s := state
 			gotTLSState = &s
+			traceMu.Unlock()
 		},
 		WroteRequest: func(httptrace.WroteRequestInfo) {
+			traceMu.Lock()
 			if requestWritten.IsZero() {
 				requestWritten = time.Now()
 			}
+			traceMu.Unlock()
 		},
 		GotFirstResponseByte: func() {
+			traceMu.Lock()
 			if firstByte.IsZero() {
 				firstByte = time.Now()
 			}
+			traceMu.Unlock()
 		},
 	}
 	tracedCtx := httptrace.WithClientTrace(reqCtx, trace)
+	if len(task.Headers) > 0 {
+		customHeaders := make([]string, 0, len(task.Headers))
+		for k := range task.Headers {
+			customHeaders = append(customHeaders, k)
+		}
+		tracedCtx = context.WithValue(tracedCtx, redirectCustomHeadersKey{}, customHeaders)
+	}
 
 	method := task.Method
 	if method == "" {
@@ -144,28 +253,26 @@ func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.C
 		req.Header.Set("User-Agent", "Upzo-Probe/1.0")
 	}
 
-	client := &http.Client{
-		Transport: r.transports.get(task.VerifyTLS),
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if !task.FollowRedirects {
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			return nil
-		},
-	}
+	client := r.transports.client(task.VerifyTLS, task.FollowRedirects)
 
 	resp, err := client.Do(req)
 	headersAt := time.Now()
+	traceMu.Lock()
+	snapDNSDur := dnsDur
+	snapConnectDur := connectDur
+	snapTLSDur := tlsDur
+	snapFirstByte := firstByte
+	snapRequestWritten := requestWritten
+	snapTLSState := gotTLSState
+	traceMu.Unlock()
+
 	if err != nil {
 		elapsed := time.Since(start)
 		res.Ok = false
 		res.LatencyMs = durationMs(elapsed)
-		res.DNSMs = durationMs(dnsDur)
-		res.TCPMs = durationMs(connectDur)
-		res.TLSMs = durationMs(tlsDur)
+		res.DNSMs = durationMs(snapDNSDur)
+		res.TCPMs = durationMs(snapConnectDur)
+		res.TLSMs = durationMs(snapTLSDur)
 		res.TTFBMs = durationMs(elapsed)
 		isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) || isNetTimeout(err)
 		if isTimeout {
@@ -174,8 +281,8 @@ func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.C
 			res.ErrorMessage = err.Error()
 		}
 		meta := failureMeta{Error: res.ErrorMessage, Timeout: isTimeout}
-		if gotTLSState != nil && len(gotTLSState.PeerCertificates) > 0 {
-			leaf := gotTLSState.PeerCertificates[0]
+		if snapTLSState != nil && len(snapTLSState.PeerCertificates) > 0 {
+			leaf := snapTLSState.PeerCertificates[0]
 			meta.TLSCN = leaf.Subject.CommonName
 			meta.TLSIssuer = leaf.Issuer.String()
 			exp := leaf.NotAfter.UTC()
@@ -188,32 +295,35 @@ func (r *Runner) runHTTP(ctx context.Context, task model.CheckTask, res *model.C
 	defer resp.Body.Close()
 
 	if resp.TLS != nil {
-		gotTLSState = resp.TLS
 		if len(resp.TLS.PeerCertificates) > 0 {
 			exp := resp.TLS.PeerCertificates[0].NotAfter.UTC()
 			res.TLSExpiry = &exp
 		}
 	}
-	if !firstByte.IsZero() {
-		ttfbStart := requestWritten
-		if ttfbStart.IsZero() || ttfbStart.After(firstByte) {
+	if !snapFirstByte.IsZero() {
+		ttfbStart := snapRequestWritten
+		if ttfbStart.IsZero() || ttfbStart.After(snapFirstByte) {
 			ttfbStart = start
 		}
-		res.TTFBMs = durationMs(firstByte.Sub(ttfbStart))
+		res.TTFBMs = durationMs(snapFirstByte.Sub(ttfbStart))
 	} else {
 		res.TTFBMs = durationMs(headersAt.Sub(start))
 	}
 
 	body, truncated, readErr := readLimited(resp.Body, maxHTTPBodyBytes)
+	if readErr == nil && truncated {
+		// Drain a bounded tail so the keep-alive connection can be reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
+	}
 	doneAt := time.Now()
 	transferRef := headersAt
-	if !firstByte.IsZero() {
-		transferRef = firstByte
+	if !snapFirstByte.IsZero() {
+		transferRef = snapFirstByte
 	}
 	res.LatencyMs = durationMs(doneAt.Sub(start))
-	res.DNSMs = durationMs(dnsDur)
-	res.TCPMs = durationMs(connectDur)
-	res.TLSMs = durationMs(tlsDur)
+	res.DNSMs = durationMs(snapDNSDur)
+	res.TCPMs = durationMs(snapConnectDur)
+	res.TLSMs = durationMs(snapTLSDur)
 	res.TransferMs = durationMs(doneAt.Sub(transferRef))
 	res.StatusCode = resp.StatusCode
 

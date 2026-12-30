@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -40,7 +41,7 @@ func New(pool *pgxpool.Pool, q queue.Queue) *Alerter {
 	return &Alerter{
 		Pool:            pool,
 		Queue:           q,
-		HTTPClient:      &http.Client{Timeout: 20 * time.Second},
+		HTTPClient:      safeAlertHTTPClient(),
 		Logger:          slog.Default(),
 		TelegramBaseURL: "https://api.telegram.org",
 		TelegramLimiter: NewChatRateLimiter(time.Second),
@@ -235,23 +236,21 @@ func (a *Alerter) sendToChannel(ctx context.Context, ch model.NotificationChanne
 		return a.sendWebhook(ctx, ch.Type, ch.Config, ev)
 	case model.ChannelEmail:
 		return sendEmail(ctx, ch.Config, ev)
+	case model.ChannelPagerDuty:
+		return a.sendPagerDuty(ctx, ch.Config, ev)
+	case model.ChannelOpsgenie:
+		return a.sendOpsgenie(ctx, ch.Config, ev)
 	default:
 		return fmt.Errorf("alerter: unsupported channel type %q", ch.Type)
 	}
 }
 
 // TestChannel implements the API ChannelTester interface by sending a test
-// notification to the supplied channel configuration.
+// notification to the supplied channel configuration using the receiver's HTTP client.
 func (a *Alerter) TestChannel(ctx context.Context, ch model.NotificationChannel) error {
-	return SendTest(ctx, ch)
-}
-
-// SendTest sends a test notification directly to a channel configuration.
-func SendTest(ctx context.Context, ch model.NotificationChannel) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	a := New(nil, nil)
 	ev := model.AlertEvent{
 		ID:            uuid.New(),
 		Event:         "test",
@@ -267,6 +266,11 @@ func SendTest(ctx context.Context, ch model.NotificationChannel) error {
 	}
 	telemetry.AlertsTotal.WithLabelValues(string(ch.Type), "test", status).Inc()
 	return err
+}
+
+// SendTest sends a test notification directly to a channel configuration.
+func SendTest(ctx context.Context, ch model.NotificationChannel) error {
+	return New(nil, nil).TestChannel(ctx, ch)
 }
 
 func decodeConfig(raw json.RawMessage) map[string]any {
@@ -336,5 +340,9 @@ func truncate(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
 	}
-	return s[:max]
+	n := max
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

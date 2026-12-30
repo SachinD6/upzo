@@ -6,13 +6,17 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/SachinD6/upzo/internal/model"
+	"github.com/SachinD6/upzo/internal/queue"
 )
 
 func TestHTTPProbeSuccessAndMetaNil(t *testing.T) {
@@ -389,5 +393,188 @@ func TestTLSProbeAndExpiryWarning(t *testing.T) {
 	}
 	if len(resWarn.Meta) == 0 {
 		t.Fatal("expected meta on tls warning")
+	}
+}
+
+func TestHTTPProbeConcurrentKeepAliveReuse(t *testing.T) {
+	var totalConns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			totalConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	runner := NewRunner()
+	defer runner.CloseIdleConnections()
+
+	const workers = 16
+	const iters = 25
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			task := model.CheckTask{
+				MonitorID:  uuid.New(),
+				Type:       model.MonitorHTTP,
+				Target:     srv.URL,
+				TimeoutMs:  2000,
+				VerifyTLS:  true,
+				Region:     "bench",
+				Assertions: model.Assertions{StatusCodes: []int{200}},
+			}
+			for j := 0; j < iters; j++ {
+				res := runner.Execute(context.Background(), task)
+				if !res.Ok {
+					t.Errorf("concurrent probe failed: %s", res.ErrorMessage)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// With keep-alive reuse, total TCP connections should be far fewer than total requests.
+	if got := totalConns.Load(); got >= workers*iters/2 {
+		t.Fatalf("expected keep-alive connection reuse, opened %d connections for %d requests", got, workers*iters)
+	}
+}
+
+func TestWorkerGracefulShutdownNoLeak(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	q := queue.NewMemoryQueue(64)
+	defer q.Close()
+
+	w := NewWorker(q, "us-east")
+	w.Concurrency = 8
+	w.HostConcurrency = 4
+	defer w.Runner.CloseIdleConnections()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	gotResults := make(chan model.CheckResult, 16)
+	resDone := make(chan error, 1)
+	go func() {
+		resDone <- q.SubscribeResults(ctx, func(_ context.Context, r model.CheckResult) error {
+			gotResults <- r
+			return nil
+		})
+	}()
+
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- w.Run(ctx)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	baseGoroutines := runtime.NumGoroutine()
+
+	const tasks = 12
+	for i := 0; i < tasks; i++ {
+		err := q.PublishTask(ctx, model.CheckTask{
+			TaskID:    uuid.NewString(),
+			MonitorID: uuid.New(),
+			Type:      model.MonitorHTTP,
+			Target:    srv.URL,
+			TimeoutMs: 2000,
+			Region:    "us-east",
+		})
+		if err != nil {
+			t.Fatalf("publish task: %v", err)
+		}
+	}
+
+	for i := 0; i < tasks; i++ {
+		select {
+		case res := <-gotResults:
+			if !res.Ok {
+				t.Fatalf("worker check failed: %s", res.ErrorMessage)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for result %d/%d", i+1, tasks)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-workerDone:
+		if err != nil {
+			t.Fatalf("worker.Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker.Run did not exit on cancel")
+	}
+	<-resDone
+	w.Runner.CloseIdleConnections()
+
+	// Give runtime a brief window to reap exited goroutines.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseGoroutines+4 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines+4 {
+		t.Fatalf("possible goroutine leak: before=%d after=%d", baseGoroutines, after)
+	}
+}
+
+func TestHTTPProbeCrossOriginRedirectStripsSensitiveHeaders(t *testing.T) {
+	var (
+		gotAuth   string
+		gotCookie string
+		gotAPIKey string
+		gotCustom string
+	)
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		gotAPIKey = r.Header.Get("X-API-Key")
+		gotCustom = r.Header.Get("X-Custom-Token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	defer originSrv.Close()
+
+	res := NewRunner().Execute(context.Background(), model.CheckTask{
+		Type:            model.MonitorHTTP,
+		Target:          originSrv.URL,
+		TimeoutMs:       2000,
+		FollowRedirects: true,
+		Headers: map[string]string{
+			"Authorization":  "Bearer secret",
+			"Cookie":         "session=secret",
+			"X-API-Key":      "key-secret",
+			"X-Custom-Token": "custom-secret",
+		},
+	})
+	if !res.Ok {
+		t.Fatalf("expected ok, got %q", res.ErrorMessage)
+	}
+	if gotAuth != "" || gotCookie != "" || gotAPIKey != "" || gotCustom != "" {
+		t.Fatalf("expected sensitive/custom headers stripped on cross-origin redirect, got auth=%q cookie=%q apikey=%q custom=%q",
+			gotAuth, gotCookie, gotAPIKey, gotCustom)
+	}
+}
+
+func TestTaskHostTrimsTrailingDot(t *testing.T) {
+	a := taskHost(model.CheckTask{Type: model.MonitorHTTP, Target: "https://Example.COM.:443/health"})
+	b := taskHost(model.CheckTask{Type: model.MonitorHTTP, Target: "https://example.com/status"})
+	if a != "example.com" || b != "example.com" {
+		t.Fatalf("expected both hosts normalized to example.com, got %q and %q", a, b)
 	}
 }

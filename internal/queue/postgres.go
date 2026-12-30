@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -16,11 +18,12 @@ import (
 
 const (
 	pgMaxAttempts     = 5
-	pgStaleLockAfter  = 2 * time.Minute
+	pgHandlerTimeout  = 2 * time.Minute
+	pgStaleLockAfter  = 5 * time.Minute
 	pgDefaultBatch    = 32
 	pgResultBatch     = 1000
 	pgDefaultPoll     = 500 * time.Millisecond
-	pgReclaimInterval = 15 * time.Second
+	pgReclaimInterval = 30 * time.Second
 )
 
 // PostgresQueue implements Queue on top of the task_queue table. It is the
@@ -32,8 +35,9 @@ type PostgresQueue struct {
 	pollInterval time.Duration
 	batchSize    int
 
-	closeOnce sync.Once
-	closed    chan struct{}
+	lastReclaim atomic.Int64 // UnixNano of last stale-lock reclaim across subscribers
+	closeOnce   sync.Once
+	closed      chan struct{}
 }
 
 // NewPostgresQueue creates a Postgres-backed queue. pollInterval defaults to
@@ -141,24 +145,24 @@ func (q *PostgresQueue) subscribeRaw(ctx context.Context, topic string, handler 
 	ticker := time.NewTicker(q.pollInterval)
 	defer ticker.Stop()
 
-	var lastReclaim time.Time
 	for {
-		if q.isClosed() {
+		if q.isClosed() || ctx.Err() != nil {
 			return nil
 		}
-		if time.Since(lastReclaim) >= pgReclaimInterval {
-			q.reclaimStale(ctx)
-			lastReclaim = time.Now()
-		}
+		q.maybeReclaimStale(ctx)
 		limit := q.batchSize
 		if topic == TopicCheckResults && limit < pgResultBatch {
 			limit = pgResultBatch
 		}
-		if err := q.pollOnce(ctx, topic, limit, handler); err != nil {
+		claimed, err := q.pollOnce(ctx, topic, limit, handler)
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			slog.Warn("postgres queue poll failed", "topic", topic, "err", err)
+		} else if claimed >= limit {
+			// The batch was full; keep draining the backlog without waiting.
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -170,6 +174,18 @@ func (q *PostgresQueue) subscribeRaw(ctx context.Context, topic string, handler 
 	}
 }
 
+func (q *PostgresQueue) maybeReclaimStale(ctx context.Context) {
+	now := time.Now().UnixNano()
+	prev := q.lastReclaim.Load()
+	if prev != 0 && time.Duration(now-prev) < pgReclaimInterval {
+		return
+	}
+	if !q.lastReclaim.CompareAndSwap(prev, now) {
+		return
+	}
+	q.reclaimStale(ctx)
+}
+
 func (q *PostgresQueue) isClosed() bool {
 	select {
 	case <-q.closed:
@@ -179,17 +195,27 @@ func (q *PostgresQueue) isClosed() bool {
 	}
 }
 
+func (q *PostgresQueue) shouldReleaseOnError(ctx context.Context) bool {
+	return (ctx != nil && ctx.Err() != nil) || q.isClosed()
+}
+
+func newClaimToken(workerID string) string {
+	return workerID + ":" + uuid.NewString()
+}
+
 func (q *PostgresQueue) reclaimStale(ctx context.Context) {
 	_, err := q.pool.Exec(ctx, `
 		UPDATE task_queue
 		SET locked_by = NULL, locked_at = NULL
-		WHERE locked_by IS NOT NULL AND locked_at < now() - interval '2 minutes'`)
+		WHERE locked_by IS NOT NULL AND locked_at < now() - make_interval(secs => $1::float8)`,
+		pgStaleLockAfter.Seconds())
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("postgres queue stale lock reclaim failed", "err", err)
 	}
 }
 
-func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, handler func(context.Context, []byte) error) error {
+func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, handler func(context.Context, []byte) error) (int, error) {
+	claimID := newClaimToken(q.workerID)
 	rows, err := q.pool.Query(ctx, `
 		WITH claimed AS (
 			SELECT id
@@ -203,9 +229,9 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 		SET locked_by = $3, locked_at = now(), attempts = q.attempts + 1
 		FROM claimed
 		WHERE q.id = claimed.id
-		RETURNING q.id, q.payload, q.attempts`, topic, limit, q.workerID)
+		RETURNING q.id, q.payload, q.attempts`, topic, limit, claimID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	batch, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pgRow, error) {
 		var r pgRow
@@ -213,50 +239,90 @@ func (q *PostgresQueue) pollOnce(ctx context.Context, topic string, limit int, h
 		return r, err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(batch) == 0 {
-		return nil
+		return 0, nil
 	}
 
-	var wg sync.WaitGroup
+	var (
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		deleteIDs  []int64
+		releaseIDs []int64
+		retries    []pgRow
+	)
 	for _, row := range batch {
 		wg.Add(1)
 		go func(r pgRow) {
 			defer wg.Done()
-			q.handleRow(ctx, topic, r, handler)
+			hctx, cancel := context.WithTimeout(ctx, pgHandlerTimeout)
+			defer cancel()
+			herr := handler(hctx, r.payload)
+			if herr == nil {
+				mu.Lock()
+				deleteIDs = append(deleteIDs, r.id)
+				mu.Unlock()
+				return
+			}
+			// Treat any handler error during shutdown (including writer.ErrStopped)
+			// as a clean release so we neither burn attempts nor drop messages.
+			if q.shouldReleaseOnError(ctx) {
+				mu.Lock()
+				releaseIDs = append(releaseIDs, r.id)
+				mu.Unlock()
+				return
+			}
+			if r.attempts >= pgMaxAttempts {
+				slog.Error("postgres queue dropping message after max attempts", "topic", topic, "id", r.id, "attempts", r.attempts, "err", herr)
+				mu.Lock()
+				deleteIDs = append(deleteIDs, r.id)
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			retries = append(retries, r)
+			mu.Unlock()
 		}(row)
 	}
 	wg.Wait()
-	return nil
-}
 
-func (q *PostgresQueue) handleRow(ctx context.Context, topic string, row pgRow, handler func(context.Context, []byte) error) {
-	hctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	herr := handler(hctx, row.payload)
-	if herr == nil {
-		if _, err := q.pool.Exec(ctx, `DELETE FROM task_queue WHERE id = $1 AND locked_by = $2`, row.id, q.workerID); err != nil && ctx.Err() == nil {
-			slog.Warn("postgres queue delete failed", "topic", topic, "id", row.id, "err", err)
+	if len(deleteIDs) > 0 {
+		if _, err := q.pool.Exec(cleanupCtx,
+			`DELETE FROM task_queue WHERE id = ANY($1::bigint[]) AND locked_by = $2`,
+			deleteIDs, claimID); err != nil && ctx.Err() == nil {
+			slog.Warn("postgres queue batch delete failed", "topic", topic, "count", len(deleteIDs), "err", err)
 		}
-		return
 	}
-	if row.attempts >= pgMaxAttempts {
-		slog.Error("postgres queue dropping message after max attempts", "topic", topic, "id", row.id, "attempts", row.attempts, "err", herr)
-		if _, err := q.pool.Exec(ctx, `DELETE FROM task_queue WHERE id = $1 AND locked_by = $2`, row.id, q.workerID); err != nil && ctx.Err() == nil {
-			slog.Warn("postgres queue delete failed", "id", row.id, "err", err)
+	if len(releaseIDs) > 0 {
+		if _, err := q.pool.Exec(cleanupCtx,
+			`UPDATE task_queue SET locked_by = NULL, locked_at = NULL, attempts = GREATEST(attempts - 1, 0) WHERE id = ANY($1::bigint[]) AND locked_by = $2`,
+			releaseIDs, claimID); err != nil {
+			slog.Warn("postgres queue batch release failed", "topic", topic, "count", len(releaseIDs), "err", err)
 		}
-		return
 	}
-	backoff := time.Second << min(row.attempts, 8)
-	if backoff > 5*time.Minute {
-		backoff = 5 * time.Minute
+	if len(retries) > 0 {
+		ids := make([]int64, len(retries))
+		backoffs := make([]float64, len(retries))
+		for i, row := range retries {
+			backoff := time.Second << min(row.attempts, 8)
+			if backoff > 5*time.Minute {
+				backoff = 5 * time.Minute
+			}
+			ids[i] = row.id
+			backoffs[i] = backoff.Seconds()
+		}
+		if _, err := q.pool.Exec(cleanupCtx, `
+			UPDATE task_queue q
+			SET locked_by = NULL, locked_at = NULL,
+			    available_at = now() + make_interval(secs => r.secs)
+			FROM unnest($1::bigint[], $2::float8[]) AS r(id, secs)
+			WHERE q.id = r.id AND q.locked_by = $3`,
+			ids, backoffs, claimID); err != nil && ctx.Err() == nil {
+			slog.Warn("postgres queue batch requeue failed", "topic", topic, "count", len(retries), "err", err)
+		}
 	}
-	_, err := q.pool.Exec(ctx, `
-		UPDATE task_queue
-		SET locked_by = NULL, locked_at = NULL, available_at = now() + make_interval(secs => $3)
-		WHERE id = $1 AND locked_by = $2`, row.id, q.workerID, backoff.Seconds())
-	if err != nil && ctx.Err() == nil {
-		slog.Warn("postgres queue retry requeue failed", "id", row.id, "err", err)
-	}
+	return len(batch), nil
 }

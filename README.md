@@ -6,17 +6,19 @@
 [![Next.js](https://img.shields.io/badge/Next.js-16-111110.svg)](https://nextjs.org)
 [![Docker Compose](https://img.shields.io/badge/Docker%20Compose-ready-2496ED.svg)](docker-compose.yml)
 
-Upzo is an open-source uptime monitor and public status page you can self-host with Docker Compose. A small Go engine runs HTTP, TCP, DNS, TLS, and heartbeat checks, stores results in PostgreSQL and TimescaleDB, evaluates multi-region quorum, and sends alerts through Telegram, Discord, Slack, signed webhooks, and email. The dashboard and public status pages are built with Next.js.
+Upzo is an open-source uptime monitor and public status page you can self-host with Docker Compose. A small Go engine runs 7 check types (HTTP, TCP, DNS, TLS expiry, ICMP ping, RDAP domain expiry, and heartbeat with configurable grace period), stores results in PostgreSQL and TimescaleDB, evaluates multi-region quorum, and sends alerts through Telegram, PagerDuty, Opsgenie, Discord, Slack, signed webhooks, and SMTP email. The dashboard and public status pages are built with Next.js.
 
 ## Highlights
 
-- **Multi-region quorum checks.** A monitor can use any set of regions with `N-of-M` failure and recovery thresholds, latency degradation, maintenance suppression, and stale region filtering.
+- **Seven check types.** Monitor HTTP endpoints (status codes, JSON assertions, body text, redirects), TCP ports, DNS records, TLS certificate expiry, ICMP ping, domain expiry via RDAP, and inbound cron heartbeats with a configurable grace period (`heartbeat_grace_seconds`, defaulting to half the interval when set to `0`).
+- **Multi-region quorum checks.** A monitor can use any set of regions with `N-of-M` failure and recovery thresholds, latency degradation, recurring maintenance suppression, and stale region filtering.
 - **Detailed probe timings.** HTTP checks capture DNS, TCP, TLS, TTFB, and transfer phases with Go `net/http/httptrace`. Healthy checks store compact timings, and failure evidence is captured only when a check fails.
-- **Actionable alerts.** Telegram messages include inline Acknowledge and Mute 1h buttons backed by Bot API long-polling. Discord, Slack, generic HMAC-signed webhooks, and SMTP email channels are also supported.
+- **Actionable alerts and routing.** Telegram messages include inline `Acknowledge`, `Mute 1h`, `Investigating`, `Identified`, and `Monitoring` buttons backed by Bot API long-polling. PagerDuty (Events API v2 trigger/resolve), Opsgenie (Alert API create/close), Discord, Slack, HMAC-signed webhooks, and SMTP email channels are built in, covering `down`, `recovered`, `degraded`, `tls_expiring`, and `domain_expiring` events.
+- **Team roles and TOTP 2FA.** Multi-user workspaces support `admin`, `member`, and `viewer` permissions plus built-in authenticator-based two-factor login (TOTP).
+- **Recurring maintenance and bulk import.** Schedule one-shot, daily, or weekly maintenance windows. Import monitors in bulk via JSON or YAML (`POST /api/v1/monitors/import`), or keep monitors and status pages synced through `upzo.yaml`.
 - **Public status pages.** Stale-while-revalidate cache with ETag, 90-day uptime bars, incident timelines, maintenance banners, RSS feed, SVG badges, custom domains, password protection, light/dark themes, accent colors, and verified email or webhook subscribers.
-- **Remote private probes.** Generate a scoped probe token in Settings and run the lightweight agent inside a private VPC. The agent polls the control plane over HTTPS and needs no inbound ports or database access.
+- **Remote private probes.** Generate a scoped probe token in Settings and run the lightweight agent (`--probe-agent`) inside a private VPC. The agent polls the control plane over HTTPS and needs no inbound ports or database access.
 - **One binary, two modes.** Run every backend role in one container for self-hosting, or split `api`, `scheduler`, `probe`, `writer`, and `alerter` across a fleet with NATS JetStream.
-- **Dashboard and config as code.** Manage monitors, incidents, maintenance, channels, status pages, API keys, and probe tokens in the UI, or sync monitors and status pages through `upzo.yaml`.
 - **Built-in observability.** Prometheus metrics on every role, optional OpenTelemetry tracing, and a prebuilt Grafana dashboard for scale mode.
 
 ## Screenshots
@@ -25,19 +27,30 @@ Upzo is an open-source uptime monitor and public status page you can self-host w
 | --- | --- |
 | <img src="docs/screenshot-dashboard.png" alt="Upzo dashboard overview" width="100%"> | <img src="docs/screenshot-status.png" alt="Upzo public status page" width="100%"> |
 
-## Quickstart (local)
+## Quickstart
+
+Start Upzo locally in three commands:
 
 ```bash
-git clone https://github.com/SachinD6/upzo.git#main
+git clone https://github.com/SachinD6/upzo.git
 cd upzo
 docker compose up --build -d
 ```
 
-- Dashboard: `http://localhost:3000` (the first visit creates your admin account)
-- Public status pages: `http://localhost:3000/status/<slug>` (create one under **Status Pages**)
-- Health and metrics: `http://localhost:8080/healthz` and `/metrics` (bound to localhost)
+1. Open `http://localhost:3000` and create your first admin account.
+2. Add monitors under **Monitors -> New monitor** and connect an alert channel under **Channels -> Add channel**.
+3. Create a public page under **Status Pages -> Create status page** (available at `http://localhost:3000/status/<slug>`).
 
-The stack starts empty by default (`SEED_DEMO=false`). Set `SEED_DEMO=true` to seed sample monitors, incidents, and history on a fresh database.
+| Endpoint | URL |
+| --- | --- |
+| Dashboard | `http://localhost:3000` |
+| Public status page | `http://localhost:3000/status/<slug>` |
+| Health check | `http://localhost:8080/healthz` |
+| Prometheus metrics | `http://localhost:8080/metrics` |
+
+The stack starts empty by default (`SEED_DEMO=false`). Set `SEED_DEMO=true` before the first boot to populate sample monitors, incidents, and check history.
+
+To stop the stack, run `docker compose down` (add `-v` only if you want to remove the database volume).
 
 ## Put it on your domain (HTTPS)
 
@@ -68,10 +81,12 @@ Set `APP_BASE_URL` to the public URL so RSS, confirmation links, and subscriber 
 
 ## Using Upzo
 
-1. **Add a monitor.** Open **Monitors -> New monitor**, enter a URL, host, or heartbeat job, choose an interval, and pick probe regions. Regions default to the online probes in your instance.
-2. **Connect alerts.** Open **Channels -> Add channel**, select Telegram, Discord, Slack, webhook, or email, then send a test alert. Monitors without explicit channel selections route to every enabled channel.
-3. **Publish a status page.** Open **Status Pages -> Create status page**, choose a slug, attach monitors in groups, and pick a theme and accent color. Optionally set a custom domain or an access password.
-4. **Embed a badge.** Open a monitor and click **Badge SVG**, or paste this into your site:
+1. **Add a monitor.** Open **Monitors -> New monitor**, choose HTTP, TCP, DNS, TLS, ICMP ping, domain expiry (RDAP), or heartbeat, set the interval (and optional grace period for heartbeats), and pick probe regions. Regions default to the online probes in your instance.
+2. **Connect alerts.** Open **Channels -> Add channel**, select Telegram, PagerDuty, Opsgenie, Discord, Slack, webhook, or email, then send a test alert. Monitors without explicit channel selections route to every enabled channel. Telegram alerts include `Acknowledge`, `Mute 1h`, `Investigating`, `Identified`, and `Monitoring` buttons.
+3. **Schedule maintenance.** Open **Maintenance** to create one-shot, daily, or weekly recurring windows. Active windows suppress alerting while keeping check history visible.
+4. **Manage team access.** Admins can add users with `admin`, `member`, or `viewer` roles under **Settings**. Every user can enable TOTP two-factor authentication with a standard authenticator app.
+5. **Publish a status page.** Open **Status Pages -> Create status page**, choose a slug, attach monitors in groups, and pick a theme and accent color. Optionally set a custom domain or an access password.
+6. **Embed a badge.** Open a monitor and click **Badge SVG**, or paste this into your site:
 
 ```html
 <a href="https://status.example.com/status/sxch" target="_blank" rel="noopener">
@@ -124,14 +139,31 @@ Starts:
 - NATS JetStream durable queues and consumer groups
 - 3 regional probe services (`us-east-1`, `eu-central-1`, `ap-south-1`)
 - Batched `pgx.CopyFrom` writer into TimescaleDB
-- Idempotent alerter for Telegram, Discord, Slack, webhooks, and SMTP
+- Idempotent alerter for Telegram, PagerDuty, Opsgenie, Discord, Slack, webhooks, and SMTP
 - Prometheus (`:9090`) and a prebuilt Grafana dashboard (`:3001`)
 
 The writer acknowledges queue messages only after the batch is persisted and consensus has run, so a crash does not silently drop buffered results.
 
-## Config as code (`upzo.yaml`)
+## Bulk import and config as code (`upzo.yaml`)
 
-See [upzo.example.yaml](upzo.example.yaml). Export or sync from the `/config` page or REST API:
+Import monitors in bulk with JSON (existing slugs are skipped and per-item errors are returned):
+
+```bash
+curl -X POST http://localhost:8080/api/v1/monitors/import \
+  -H "Authorization: Bearer $UPZO_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "monitors": [
+      { "name": "Core API", "slug": "core-api", "type": "http", "target": "https://api.example.com/healthz", "interval_seconds": 30 },
+      { "name": "Edge Gateway", "slug": "edge-gw", "type": "ping", "target": "1.1.1.1", "interval_seconds": 30 },
+      { "name": "Primary Domain", "slug": "primary-domain", "type": "domain", "target": "example.com", "interval_seconds": 86400 }
+    ]
+  }'
+```
+
+The same endpoint also accepts YAML (`Content-Type: text/yaml` or `format=yaml`).
+
+For full two-way config sync, see [upzo.example.yaml](upzo.example.yaml). Export or sync from the `/config` page or REST API:
 
 ```bash
 curl -X POST -H "Authorization: Bearer $UPZO_API_KEY" \
@@ -153,7 +185,7 @@ Copy [.env.example](.env.example) to `.env` to customize. Common variables:
 | `SEED_DEMO` | `false` | Seed sample monitors, incidents, and history on first boot |
 | `APP_BASE_URL` | `http://localhost:3000` | Public base URL used in RSS, badge links, and subscriber messages |
 | `COOKIE_SECURE` | `false` (`true` with `UPZO_DOMAIN`) | Mark session and status page cookies `Secure` |
-| `TELEGRAM_POLL_ENABLED` | `true` | Long-poll Telegram for Ack and Mute buttons |
+| `TELEGRAM_POLL_ENABLED` | `true` | Long-poll Telegram for Acknowledge, Mute 1h, and incident status buttons |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | unset | Global SMTP settings for email channels and email subscribers |
 | `UPZO_ALLOW_PRIVATE_SUBSCRIBERS` | `false` | Allow subscriber webhooks to target private or loopback addresses |
 

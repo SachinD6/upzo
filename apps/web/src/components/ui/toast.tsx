@@ -4,12 +4,14 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
+  useRef,
   useState,
 } from "react";
-import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-type ToastVariant = "success" | "error" | "info";
+export type ToastVariant = "success" | "error" | "info";
 
 interface ToastItem {
   id: number;
@@ -33,10 +35,36 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 let nextId = 1;
 
+const accentDotClasses: Record<ToastVariant, string> = {
+  success: "bg-[var(--status-up)]",
+  error: "bg-[var(--status-down)]",
+  info: "bg-secondary",
+};
+
+const accentRingClasses: Record<ToastVariant, string> = {
+  success: "bg-[var(--status-up-soft)] border-[var(--status-up-border)]",
+  error: "bg-[var(--status-down-soft)] border-[var(--status-down-border)]",
+  info: "bg-subtle border-border",
+};
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
   const dismiss = useCallback((id: number) => {
+    const timerId = timersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      timersRef.current.delete(id);
+    }
     setItems((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
@@ -51,10 +79,17 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       variant?: ToastVariant;
     }) => {
       const id = nextId++;
-      setItems((prev) => [...prev.slice(-4), { id, title, description, variant }]);
-      setTimeout(() => dismiss(id), variant === "error" ? 5000 : 3200);
+      setItems((prev) => {
+        const next = [...prev.slice(-4), { id, title, description, variant }];
+        return next;
+      });
+      const timerId = window.setTimeout(() => {
+        timersRef.current.delete(id);
+        setItems((prev) => prev.filter((item) => item.id !== id));
+      }, variant === "error" ? 5000 : 3200);
+      timersRef.current.set(id, timerId);
     },
-    [dismiss],
+    [],
   );
 
   const success = useCallback(
@@ -84,32 +119,29 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         {items.map((item) => (
           <div
             key={item.id}
-            className="pointer-events-auto flex items-start gap-2.5 rounded-xl border border-border bg-elevated px-3.5 py-3 shadow-[var(--shadow-md)] animate-fade-in"
+            role={item.variant === "error" ? "alert" : "status"}
+            className="pointer-events-auto flex items-start gap-2.5 rounded-2xl border border-border bg-elevated px-3.5 py-3 shadow-[var(--shadow-md)] animate-toast-in"
           >
-            {item.variant === "success" && (
-              <CheckCircle2
-                className="h-4 w-4 shrink-0 text-[var(--status-up)] mt-0.5"
-                strokeWidth={1.7}
+            <span
+              aria-hidden="true"
+              className={cn(
+                "mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border",
+                accentRingClasses[item.variant],
+              )}
+            >
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  accentDotClasses[item.variant],
+                )}
               />
-            )}
-            {item.variant === "error" && (
-              <AlertCircle
-                className="h-4 w-4 shrink-0 text-[var(--status-down)] mt-0.5"
-                strokeWidth={1.7}
-              />
-            )}
-            {item.variant === "info" && (
-              <Info
-                className="h-4 w-4 shrink-0 text-secondary mt-0.5"
-                strokeWidth={1.7}
-              />
-            )}
-            <div className="min-w-0 flex-1">
+            </span>
+            <div className="min-w-0 flex-1 pt-0.5">
               <p className="text-[13px] font-medium text-ink leading-4">
                 {item.title}
               </p>
               {item.description && (
-                <p className="mt-1 text-xs text-secondary leading-4 break-words">
+                <p className="mt-1 text-[12px] text-secondary leading-4 break-words">
                   {item.description}
                 </p>
               )}
@@ -118,9 +150,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => dismiss(item.id)}
               aria-label="Dismiss notification"
-              className={cn(
-                "shrink-0 rounded p-0.5 text-muted hover:text-ink transition-colors cursor-pointer",
-              )}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>

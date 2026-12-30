@@ -154,6 +154,34 @@ export const QUICKSTART_SNIPPETS = [
   },
 ] as const;
 
+export const CHECK_TYPES = [
+  "HTTP",
+  "TCP",
+  "DNS",
+  "TLS",
+  "Ping",
+  "Domain",
+  "Heartbeat",
+] as const;
+
+export const INCIDENT_STATUS_ACTIONS = [
+  {
+    id: "investigating",
+    label: "Investigating",
+    message: "We are investigating this incident.",
+  },
+  {
+    id: "identified",
+    label: "Identified",
+    message: "The cause of this incident has been identified.",
+  },
+  {
+    id: "monitoring",
+    label: "Monitoring",
+    message: "A fix is in place and we are monitoring recovery.",
+  },
+] as const;
+
 export const BENCHMARK_STATS = [
   { label: "Sustained throughput", target: 12102, decimals: 0, unit: "checks/s" },
   { label: "Virtual monitors", target: 10000, decimals: 0, unit: "active" },

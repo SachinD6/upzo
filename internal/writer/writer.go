@@ -4,16 +4,19 @@
 package writer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/SachinD6/upzo/internal/model"
@@ -26,10 +29,11 @@ var ErrStopped = errors.New("writer: stopped")
 
 // Config tunes batching and the optional result hook.
 type Config struct {
-	BatchSize     int
-	FlushInterval time.Duration
-	ChannelSize   int
-	OnResult      func(ctx context.Context, r model.CheckResult)
+	BatchSize       int
+	FlushInterval   time.Duration
+	ChannelSize     int
+	OnResult        func(ctx context.Context, r model.CheckResult)
+	EvalConcurrency int
 }
 
 // Writer consumes CheckResults and flushes them to Postgres in batches.
@@ -39,14 +43,18 @@ type writerItem struct {
 }
 
 type Writer struct {
-	pool    *pgxpool.Pool
-	queue   queue.Queue
-	cfg     Config
-	in      chan writerItem
-	runDone chan struct{}
-	stopped atomic.Bool
-	Logger  *slog.Logger
+	pool      *pgxpool.Pool
+	queue     queue.Queue
+	cfg       Config
+	in        chan writerItem
+	runDone   chan struct{}
+	drainDone chan struct{}
+	stopped   atomic.Bool
+	Logger    *slog.Logger
+	persistFn func(ctx context.Context, batch []model.CheckResult) error
 }
+
+const syncWaitOnCancel = 20 * time.Second
 
 // NewWriter creates a writer with sane defaults (BatchSize 500, FlushInterval 1s).
 func NewWriter(pool *pgxpool.Pool, q queue.Queue, cfg Config) *Writer {
@@ -62,13 +70,17 @@ func NewWriter(pool *pgxpool.Pool, q queue.Queue, cfg Config) *Writer {
 	if cfg.ChannelSize < 16 {
 		cfg.ChannelSize = 16
 	}
+	if cfg.EvalConcurrency <= 0 {
+		cfg.EvalConcurrency = 16
+	}
 	return &Writer{
-		pool:    pool,
-		queue:   q,
-		cfg:     cfg,
-		in:      make(chan writerItem, cfg.ChannelSize),
-		runDone: make(chan struct{}),
-		Logger:  slog.Default(),
+		pool:      pool,
+		queue:     q,
+		cfg:       cfg,
+		in:        make(chan writerItem, cfg.ChannelSize),
+		runDone:   make(chan struct{}),
+		drainDone: make(chan struct{}),
+		Logger:    slog.Default(),
 	}
 }
 
@@ -115,13 +127,46 @@ func (w *Writer) EnqueueSync(ctx context.Context, r model.CheckResult) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
-	case <-w.runDone:
+		// The item was already accepted into w.in; wait for Run to finish
+		// draining/flushing it so queue consumers do not requeue a row that
+		// is still persisted during shutdown.
+		if w.drainDone == nil {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(syncWaitOnCancel)
+		defer timer.Stop()
 		select {
 		case err := <-done:
 			return err
-		default:
-			return ErrStopped
+		case <-w.drainDone:
+			select {
+			case err := <-done:
+				return err
+			default:
+				return ctx.Err()
+			}
+		case <-timer.C:
+			return ctx.Err()
+		}
+	case <-w.runDone:
+		if w.drainDone == nil {
+			select {
+			case err := <-done:
+				return err
+			default:
+				return ErrStopped
+			}
+		}
+		select {
+		case err := <-done:
+			return err
+		case <-w.drainDone:
+			select {
+			case err := <-done:
+				return err
+			default:
+				return ErrStopped
+			}
 		}
 	}
 }
@@ -129,11 +174,14 @@ func (w *Writer) EnqueueSync(ctx context.Context, r model.CheckResult) error {
 // Run consumes queue results (when a queue was supplied) and buffered results
 // until ctx is canceled, then drains and flushes remaining buffered results.
 func (w *Writer) Run(ctx context.Context) error {
-	if w.pool == nil {
+	if w.pool == nil && w.persistFn == nil {
 		return errors.New("writer: nil pool")
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if w.drainDone != nil {
+		defer close(w.drainDone)
 	}
 	log := w.Logger
 	if log == nil {
@@ -266,22 +314,78 @@ func (w *Writer) flush(ctx context.Context, batch []model.CheckResult) error {
 	if len(batch) == 0 {
 		return nil
 	}
-	if err := w.copyCheckResults(ctx, batch); err != nil {
-		return err
-	}
-	if err := w.updateRegionStates(ctx, batch); err != nil {
-		return err
-	}
-	if err := w.updateRollups(ctx, batch); err != nil {
-		return err
+	if w.persistFn != nil {
+		if err := w.persistFn(ctx, batch); err != nil {
+			return err
+		}
+	} else {
+		if err := w.copyCheckResults(ctx, batch); err != nil {
+			return err
+		}
+		if err := w.updateRegionStates(ctx, batch); err != nil {
+			return err
+		}
+		if err := w.updateRollups(ctx, batch); err != nil {
+			return err
+		}
 	}
 	telemetry.WriterBatchSize.Observe(float64(len(batch)))
 	if w.cfg.OnResult != nil {
-		for _, r := range batch {
+		w.dispatchOnResult(ctx, batch)
+	}
+	return nil
+}
+
+// dispatchOnResult evaluates OnResult per monitor. Results for one monitor run
+// sequentially in arrival order, while different monitors run concurrently up
+// to EvalConcurrency. It returns only after every result in the batch has been
+// evaluated, so batch acknowledgement remains ack-after-consensus.
+func (w *Writer) dispatchOnResult(ctx context.Context, batch []model.CheckResult) {
+	type monitorGroup struct {
+		results []model.CheckResult
+	}
+	groups := make([]*monitorGroup, 0, len(batch))
+	byID := make(map[uuid.UUID]*monitorGroup, len(batch))
+	for _, r := range batch {
+		g, ok := byID[r.MonitorID]
+		if !ok {
+			g = &monitorGroup{}
+			byID[r.MonitorID] = g
+			groups = append(groups, g)
+		}
+		g.results = append(g.results, r)
+	}
+	runGroup := func(g *monitorGroup) {
+		for _, r := range g.results {
 			w.cfg.OnResult(ctx, r)
 		}
 	}
-	return nil
+	limit := w.cfg.EvalConcurrency
+	if limit <= 1 || len(groups) <= 1 {
+		for _, g := range groups {
+			runGroup(g)
+		}
+		return
+	}
+	if limit > len(groups) {
+		limit = len(groups)
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(limit)
+	for i := 0; i < limit; i++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(groups) {
+					return
+				}
+				runGroup(groups[idx])
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (w *Writer) copyCheckResults(ctx context.Context, batch []model.CheckResult) error {
@@ -316,12 +420,74 @@ func (w *Writer) copyCheckResults(ctx context.Context, batch []model.CheckResult
 	return nil
 }
 
+const updateRegionStatesSQL = `
+		INSERT INTO monitor_region_state (
+			monitor_id, region, ok, status_code, latency_ms, dns_ms, tcp_ms,
+			tls_ms, ttfb_ms, transfer_ms, tls_expiry, error_message, checked_at
+		)
+		SELECT u.monitor_id, u.region, u.ok, u.status_code, u.latency_ms, u.dns_ms, u.tcp_ms,
+		       u.tls_ms, u.ttfb_ms, u.transfer_ms, u.tls_expiry, u.error_message, u.checked_at
+		FROM unnest(
+			$1::uuid[], $2::text[], $3::boolean[], $4::int[], $5::int[], $6::int[],
+			$7::int[], $8::int[], $9::int[], $10::int[], $11::timestamptz[], $12::text[], $13::timestamptz[]
+		) AS u(
+			monitor_id, region, ok, status_code, latency_ms, dns_ms, tcp_ms,
+			tls_ms, ttfb_ms, transfer_ms, tls_expiry, error_message, checked_at
+		)
+		INNER JOIN monitors m ON m.id = u.monitor_id
+		ORDER BY u.monitor_id, u.region
+		ON CONFLICT (monitor_id, region) DO UPDATE SET
+			ok = EXCLUDED.ok,
+			status_code = EXCLUDED.status_code,
+			latency_ms = EXCLUDED.latency_ms,
+			dns_ms = EXCLUDED.dns_ms,
+			tcp_ms = EXCLUDED.tcp_ms,
+			tls_ms = EXCLUDED.tls_ms,
+			ttfb_ms = EXCLUDED.ttfb_ms,
+			transfer_ms = EXCLUDED.transfer_ms,
+			tls_expiry = EXCLUDED.tls_expiry,
+			error_message = EXCLUDED.error_message,
+			checked_at = EXCLUDED.checked_at
+		WHERE EXCLUDED.checked_at >= monitor_region_state.checked_at`
+
+const updateRollupsSQL = `
+		INSERT INTO monitor_hourly_rollups (
+			bucket, monitor_id, total_checks, ok_checks, avg_latency_ms,
+			p95_latency_ms, min_latency_ms, max_latency_ms
+		)
+		SELECT u.bucket, u.monitor_id, u.total_checks, u.ok_checks, u.avg_latency_ms,
+		       u.p95_latency_ms, u.min_latency_ms, u.max_latency_ms
+		FROM unnest(
+			$1::timestamptz[], $2::uuid[], $3::int[], $4::int[], $5::float8[],
+			$6::float8[], $7::int[], $8::int[]
+		) AS u(
+			bucket, monitor_id, total_checks, ok_checks, avg_latency_ms,
+			p95_latency_ms, min_latency_ms, max_latency_ms
+		)
+		ORDER BY u.monitor_id, u.bucket
+		ON CONFLICT (monitor_id, bucket) DO UPDATE SET
+			total_checks = monitor_hourly_rollups.total_checks + EXCLUDED.total_checks,
+			ok_checks = monitor_hourly_rollups.ok_checks + EXCLUDED.ok_checks,
+			avg_latency_ms = COALESCE(
+				(
+					monitor_hourly_rollups.avg_latency_ms * monitor_hourly_rollups.total_checks +
+					EXCLUDED.avg_latency_ms * EXCLUDED.total_checks
+				) / NULLIF(monitor_hourly_rollups.total_checks + EXCLUDED.total_checks, 0),
+				0
+			),
+			p95_latency_ms = GREATEST(monitor_hourly_rollups.p95_latency_ms, EXCLUDED.p95_latency_ms),
+			min_latency_ms = LEAST(monitor_hourly_rollups.min_latency_ms, EXCLUDED.min_latency_ms),
+			max_latency_ms = GREATEST(monitor_hourly_rollups.max_latency_ms, EXCLUDED.max_latency_ms)`
+
 type regionKey struct {
 	monitorID uuid.UUID
 	region    string
 }
 
 func (w *Writer) updateRegionStates(ctx context.Context, batch []model.CheckResult) error {
+	if len(batch) == 0 {
+		return nil
+	}
 	latest := make(map[regionKey]model.CheckResult, len(batch))
 	for _, r := range batch {
 		key := regionKey{monitorID: r.MonitorID, region: r.Region}
@@ -334,45 +500,53 @@ func (w *Writer) updateRegionStates(ctx context.Context, batch []model.CheckResu
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].monitorID != keys[j].monitorID {
-			return keys[i].monitorID.String() < keys[j].monitorID.String()
+		if cmp := bytes.Compare(keys[i].monitorID[:], keys[j].monitorID[:]); cmp != 0 {
+			return cmp < 0
 		}
 		return keys[i].region < keys[j].region
 	})
 
-	batchPg := &pgx.Batch{}
-	for _, key := range keys {
+	n := len(keys)
+	monitorIDs := make([]uuid.UUID, n)
+	regions := make([]string, n)
+	oks := make([]bool, n)
+	statusCodes := make([]int32, n)
+	latencies := make([]int32, n)
+	dnsMs := make([]int32, n)
+	tcpMs := make([]int32, n)
+	tlsMs := make([]int32, n)
+	ttfbMs := make([]int32, n)
+	transferMs := make([]int32, n)
+	tlsExpiries := make([]pgtype.Timestamptz, n)
+	errorMessages := make([]string, n)
+	checkedAts := make([]time.Time, n)
+	now := time.Now().UTC()
+	for i, key := range keys {
 		r := latest[key]
 		checkedAt := r.Time
 		if checkedAt.IsZero() {
-			checkedAt = time.Now().UTC()
+			checkedAt = now
 		}
-		var tlsExpiry any
+		monitorIDs[i] = r.MonitorID
+		regions[i] = key.region
+		oks[i] = r.Ok
+		statusCodes[i] = int32(r.StatusCode)
+		latencies[i] = int32(r.LatencyMs)
+		dnsMs[i] = int32(r.DNSMs)
+		tcpMs[i] = int32(r.TCPMs)
+		tlsMs[i] = int32(r.TLSMs)
+		ttfbMs[i] = int32(r.TTFBMs)
+		transferMs[i] = int32(r.TransferMs)
 		if r.TLSExpiry != nil {
-			tlsExpiry = *r.TLSExpiry
+			tlsExpiries[i] = pgtype.Timestamptz{Time: *r.TLSExpiry, Valid: true}
 		}
-		batchPg.Queue(`
-			INSERT INTO monitor_region_state (
-				monitor_id, region, ok, status_code, latency_ms, dns_ms, tcp_ms,
-				tls_ms, ttfb_ms, transfer_ms, tls_expiry, error_message, checked_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-			ON CONFLICT (monitor_id, region) DO UPDATE SET
-				ok = EXCLUDED.ok,
-				status_code = EXCLUDED.status_code,
-				latency_ms = EXCLUDED.latency_ms,
-				dns_ms = EXCLUDED.dns_ms,
-				tcp_ms = EXCLUDED.tcp_ms,
-				tls_ms = EXCLUDED.tls_ms,
-				ttfb_ms = EXCLUDED.ttfb_ms,
-				transfer_ms = EXCLUDED.transfer_ms,
-				tls_expiry = EXCLUDED.tls_expiry,
-				error_message = EXCLUDED.error_message,
-				checked_at = EXCLUDED.checked_at
-			WHERE EXCLUDED.checked_at >= monitor_region_state.checked_at`,
-			key.monitorID, key.region, r.Ok, r.StatusCode, r.LatencyMs, r.DNSMs,
-			r.TCPMs, r.TLSMs, r.TTFBMs, r.TransferMs, tlsExpiry, r.ErrorMessage, checkedAt)
+		errorMessages[i] = r.ErrorMessage
+		checkedAts[i] = checkedAt
 	}
-	if err := w.pool.SendBatch(ctx, batchPg).Close(); err != nil {
+	_, err := w.pool.Exec(ctx, updateRegionStatesSQL,
+		monitorIDs, regions, oks, statusCodes, latencies, dnsMs, tcpMs,
+		tlsMs, ttfbMs, transferMs, tlsExpiries, errorMessages, checkedAts)
+	if err != nil {
 		return fmt.Errorf("update monitor_region_state: %w", err)
 	}
 	return nil
@@ -393,11 +567,15 @@ type rollupAgg struct {
 }
 
 func (w *Writer) updateRollups(ctx context.Context, batch []model.CheckResult) error {
+	if len(batch) == 0 {
+		return nil
+	}
 	aggs := make(map[rollupKey]*rollupAgg, len(batch))
+	now := time.Now().UTC()
 	for _, r := range batch {
 		tm := r.Time
 		if tm.IsZero() {
-			tm = time.Now().UTC()
+			tm = now
 		}
 		key := rollupKey{monitorID: r.MonitorID, bucket: tm.UTC().Truncate(time.Hour)}
 		agg, ok := aggs[key]
@@ -423,35 +601,35 @@ func (w *Writer) updateRollups(ctx context.Context, batch []model.CheckResult) e
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].monitorID != keys[j].monitorID {
-			return keys[i].monitorID.String() < keys[j].monitorID.String()
+		if cmp := bytes.Compare(keys[i].monitorID[:], keys[j].monitorID[:]); cmp != 0 {
+			return cmp < 0
 		}
 		return keys[i].bucket.Before(keys[j].bucket)
 	})
 
-	batchPg := &pgx.Batch{}
-	for _, key := range keys {
+	n := len(keys)
+	buckets := make([]time.Time, n)
+	monitorIDs := make([]uuid.UUID, n)
+	totals := make([]int32, n)
+	oks := make([]int32, n)
+	avgs := make([]float64, n)
+	p95s := make([]float64, n)
+	minLatencies := make([]int32, n)
+	maxLatencies := make([]int32, n)
+	for i, key := range keys {
 		agg := aggs[key]
-		avg := float64(agg.sumLatency) / float64(agg.total)
-		p95 := percentile95(agg.latencies)
-		batchPg.Queue(`
-			INSERT INTO monitor_hourly_rollups (
-				bucket, monitor_id, total_checks, ok_checks, avg_latency_ms,
-				p95_latency_ms, min_latency_ms, max_latency_ms
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-			ON CONFLICT (monitor_id, bucket) DO UPDATE SET
-				total_checks = monitor_hourly_rollups.total_checks + EXCLUDED.total_checks,
-				ok_checks = monitor_hourly_rollups.ok_checks + EXCLUDED.ok_checks,
-				avg_latency_ms = (
-					monitor_hourly_rollups.avg_latency_ms * monitor_hourly_rollups.total_checks +
-					EXCLUDED.avg_latency_ms * EXCLUDED.total_checks
-				) / (monitor_hourly_rollups.total_checks + EXCLUDED.total_checks),
-				p95_latency_ms = GREATEST(monitor_hourly_rollups.p95_latency_ms, EXCLUDED.p95_latency_ms),
-				min_latency_ms = LEAST(monitor_hourly_rollups.min_latency_ms, EXCLUDED.min_latency_ms),
-				max_latency_ms = GREATEST(monitor_hourly_rollups.max_latency_ms, EXCLUDED.max_latency_ms)`,
-			key.bucket, key.monitorID, agg.total, agg.ok, avg, p95, agg.minLatency, agg.maxLatency)
+		buckets[i] = key.bucket
+		monitorIDs[i] = key.monitorID
+		totals[i] = int32(agg.total)
+		oks[i] = int32(agg.ok)
+		avgs[i] = float64(agg.sumLatency) / float64(agg.total)
+		p95s[i] = percentile95(agg.latencies)
+		minLatencies[i] = int32(agg.minLatency)
+		maxLatencies[i] = int32(agg.maxLatency)
 	}
-	if err := w.pool.SendBatch(ctx, batchPg).Close(); err != nil {
+	_, err := w.pool.Exec(ctx, updateRollupsSQL,
+		buckets, monitorIDs, totals, oks, avgs, p95s, minLatencies, maxLatencies)
+	if err != nil {
 		return fmt.Errorf("update monitor_hourly_rollups: %w", err)
 	}
 	return nil

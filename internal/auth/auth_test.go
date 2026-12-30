@@ -88,6 +88,62 @@ func TestTokenGenerationAndHashing(t *testing.T) {
 	}
 }
 
+func TestTOTPCodeAndVerifyKnownSecret(t *testing.T) {
+	// Base32 of the ASCII bytes "12345678901234567890"; at t=59s the 30s counter is 1.
+	const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	at := time.Date(1970, 1, 1, 0, 0, 59, 0, time.UTC)
+
+	code, err := TOTPCode(secret, at)
+	if err != nil {
+		t.Fatalf("TOTPCode: %v", err)
+	}
+	if code != "287082" {
+		t.Fatalf("expected code 287082 for known secret at t=59, got %q", code)
+	}
+	if !VerifyTOTP(secret, code, at) {
+		t.Fatalf("expected code to verify at its own timestamp")
+	}
+	// One period of drift either way still verifies.
+	if !VerifyTOTP(secret, code, at.Add(-30*time.Second)) {
+		t.Fatalf("expected code to verify one period early")
+	}
+	if !VerifyTOTP(secret, code, at.Add(30*time.Second)) {
+		t.Fatalf("expected code to verify one period late")
+	}
+	if VerifyTOTP(secret, "000000", at) {
+		t.Fatalf("expected wrong code to be rejected")
+	}
+	if VerifyTOTP(secret, code, at.Add(90*time.Second)) {
+		t.Fatalf("expected code to be rejected three periods later")
+	}
+	if VerifyTOTP("not-base32!", code, at) {
+		t.Fatalf("expected undecodable secret to be rejected")
+	}
+}
+
+func TestTOTPSecretAndURL(t *testing.T) {
+	secret, err := GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	if len(secret) != 32 {
+		t.Fatalf("expected 32-char secret, got %q", secret)
+	}
+	link := OTPAuthURL("ops@example.com", secret)
+	if !strings.HasPrefix(link, "otpauth://totp/Upzo:ops@example.com?") || !strings.Contains(link, "secret="+secret) {
+		t.Fatalf("unexpected otpauth URL: %s", link)
+	}
+	now := time.Now()
+	code, err := TOTPCode(secret, now)
+	if err != nil || !VerifyTOTP(secret, code, now) {
+		t.Fatalf("generated secret did not round-trip: code=%q err=%v", code, err)
+	}
+	tok, hash, err := GeneratePendingLoginToken()
+	if err != nil || !strings.HasPrefix(tok, "upz_2fa_") || !bytes.Equal(hash, HashToken(tok)) {
+		t.Fatalf("unexpected pending token: %q err=%v", tok, err)
+	}
+}
+
 func TestCookieAndBearerHelpers(t *testing.T) {
 	rec := httptest.NewRecorder()
 	exp := time.Now().Add(time.Hour)
@@ -120,5 +176,40 @@ func TestCookieAndBearerHelpers(t *testing.T) {
 	cleared := clearRec.Result().Cookies()[0]
 	if cleared.MaxAge != -1 || cleared.Value != "" {
 		t.Fatalf("expected cleared cookie, got %+v", cleared)
+	}
+}
+
+func TestVerifyTOTPStepAndSecretEncryption(t *testing.T) {
+	const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	at := time.Date(1970, 1, 1, 0, 0, 59, 0, time.UTC)
+	step, ok := VerifyTOTPStep(secret, "287 082", at)
+	if !ok || step != 1 {
+		t.Fatalf("expected step=1 ok=true, got step=%d ok=%v", step, ok)
+	}
+
+	// Without key: plaintext passthrough.
+	t.Setenv(totpEncEnvVar, "")
+	plain, err := EncryptTOTPSecret(secret)
+	if err != nil || plain != secret {
+		t.Fatalf("expected plaintext without key, got %q err=%v", plain, err)
+	}
+
+	// With key: AES-256-GCM envelope with prefix.
+	t.Setenv(totpEncEnvVar, "super-secret-test-key-material")
+	enc, err := EncryptTOTPSecret(secret)
+	if err != nil {
+		t.Fatalf("EncryptTOTPSecret: %v", err)
+	}
+	if !strings.HasPrefix(enc, totpEncPrefix) || enc == secret {
+		t.Fatalf("expected encrypted envelope, got %q", enc)
+	}
+	dec, err := DecryptTOTPSecret(enc)
+	if err != nil || dec != secret {
+		t.Fatalf("DecryptTOTPSecret got %q err=%v", dec, err)
+	}
+	// Wrong key must fail decryption.
+	t.Setenv(totpEncEnvVar, "wrong-key-material")
+	if _, err := DecryptTOTPSecret(enc); err == nil {
+		t.Fatal("expected decryption failure with wrong key")
 	}
 }

@@ -72,7 +72,7 @@ func (a *Alerter) sendWebhook(ctx context.Context, typ model.ChannelType, raw js
 
 	client := a.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = safeAlertHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -95,7 +95,7 @@ func buildDiscordPayload(ev model.AlertEvent) map[string]any {
 		color = 0x10B981
 	case "degraded":
 		color = 0xF59E0B
-	case "tls_expiring":
+	case "tls_expiring", "domain_expiring":
 		color = 0xEAB308
 	}
 	title := ev.Title

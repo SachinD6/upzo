@@ -1,8 +1,12 @@
 package consensus
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/SachinD6/upzo/internal/model"
 )
@@ -257,5 +261,124 @@ func TestEvaluateQuorumHysteresisThresholds(t *testing.T) {
 	})
 	if res.NextStatus != model.StatusUp || res.ConsecutiveSuccesses != 2 {
 		t.Fatalf("second success should recover: %+v", res)
+	}
+}
+
+func BenchmarkEvaluateQuorum(b *testing.B) {
+	now := time.Now().UTC()
+	in := QuorumInput{
+		CurrentStatus: model.StatusUp,
+		RegionStates: []model.RegionState{
+			state("us-east", true, 42, time.Second, now),
+			state("eu-west", true, 55, 2*time.Second, now),
+			state("ap-south", true, 63, time.Second, now),
+		},
+		QuorumThreshold:      2,
+		MaxLatencyMs:         500,
+		FailureThreshold:     2,
+		RecoveryThreshold:    2,
+		IntervalSeconds:      60,
+		ConsecutiveSuccesses: 1,
+		Now:                  now,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		res := EvaluateQuorum(in)
+		if res.NextStatus != model.StatusUp {
+			b.Fatalf("unexpected status %s", res.NextStatus)
+		}
+	}
+}
+
+func TestEvaluateQuorumConcurrent(t *testing.T) {
+	now := time.Now().UTC()
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			states := []model.RegionState{
+				state("us-east", id%2 == 0, 40+id, time.Second, now),
+				state("eu-west", true, 55, time.Second, now),
+				state("ap-south", id%3 != 0, 70, time.Second, now),
+			}
+			for i := 0; i < 200; i++ {
+				res := EvaluateQuorum(QuorumInput{
+					CurrentStatus:     model.StatusUp,
+					RegionStates:      states,
+					QuorumThreshold:   2,
+					MaxLatencyMs:      200,
+					FailureThreshold:  2,
+					RecoveryThreshold: 2,
+					IntervalSeconds:   60,
+					Now:               now,
+				})
+				if res.NextStatus == "" {
+					t.Errorf("empty NextStatus")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestMonitorLockStripeDistribution(t *testing.T) {
+	seen := make(map[uint32]int, monitorLockStripes)
+	for i := 0; i < 1024; i++ {
+		id := uuid.New()
+		stripe := monitorLockStripe(id)
+		if stripe >= monitorLockStripes {
+			t.Fatalf("stripe out of range: %d", stripe)
+		}
+		seen[stripe]++
+	}
+	if len(seen) < monitorLockStripes/2 {
+		t.Fatalf("poor lock stripe distribution: only %d/%d stripes hit", len(seen), monitorLockStripes)
+	}
+}
+
+func TestShouldSendExpiryAlert(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	soon := now.Add(5 * 24 * time.Hour)
+	expired := now.Add(-2 * time.Hour)
+	far := now.Add(60 * 24 * time.Hour)
+
+	domainMon := monitorRecord{typ: string(model.MonitorDomain), tlsWarnDays: 14}
+	tlsMon := monitorRecord{typ: string(model.MonitorTLS), tlsWarnDays: 14}
+
+	if !shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &soon}, model.StatusDown, now) {
+		t.Fatal("expected domain_expiring to fire for expiring (not yet expired) domain even when StatusDown")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &expired}, model.StatusDown, now) {
+		t.Fatal("did not expect domain_expiring for already-expired domain in StatusDown")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &far}, model.StatusUp, now) {
+		t.Fatal("did not expect domain_expiring outside warn window")
+	}
+	if shouldSendExpiryAlert(tlsMon, model.CheckResult{TLSExpiry: &soon}, model.StatusDown, now) {
+		t.Fatal("did not expect tls_expiring when TLS monitor is StatusDown")
+	}
+	if !shouldSendExpiryAlert(tlsMon, model.CheckResult{TLSExpiry: &soon}, model.StatusDegraded, now) {
+		t.Fatal("expected tls_expiring when TLS monitor is StatusDegraded")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &soon}, model.StatusMaintenance, now) {
+		t.Fatal("did not expect expiry alert during maintenance")
+	}
+	if shouldSendExpiryAlert(domainMon, model.CheckResult{TLSExpiry: &soon}, model.StatusPaused, now) {
+		t.Fatal("did not expect expiry alert while paused")
+	}
+}
+
+func TestEngineSetContextAndShutdown(t *testing.T) {
+	eng := NewEngine(nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng.SetContext(ctx)
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
+	defer shutdownCancel()
+	if err := eng.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("unexpected Shutdown error: %v", err)
 	}
 }

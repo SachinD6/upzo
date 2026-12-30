@@ -77,8 +77,8 @@ func TestFormatTelegramDownMessageAndButtons(t *testing.T) {
 	if strings.Contains(text, "<prod>") {
 		t.Errorf("message not HTML escaped:\n%s", text)
 	}
-	if markup == nil || len(markup.InlineKeyboard) == 0 || len(markup.InlineKeyboard[0]) != 2 {
-		t.Fatalf("expected two inline buttons, got %+v", markup)
+	if markup == nil || len(markup.InlineKeyboard) < 2 || len(markup.InlineKeyboard[0]) != 2 {
+		t.Fatalf("expected ack/mute row plus update row, got %+v", markup)
 	}
 	ack := markup.InlineKeyboard[0][0]
 	mute := markup.InlineKeyboard[0][1]
@@ -87,6 +87,12 @@ func TestFormatTelegramDownMessageAndButtons(t *testing.T) {
 	}
 	if mute.CallbackData != "mute:"+monitorID.String() {
 		t.Fatalf("mute callback=%q", mute.CallbackData)
+	}
+	if len(markup.InlineKeyboard[1]) != 3 {
+		t.Fatalf("expected investigating/identified/monitoring buttons, got %+v", markup.InlineKeyboard[1])
+	}
+	if markup.InlineKeyboard[1][0].CallbackData != "upd:"+incidentID.String()+":investigating" {
+		t.Fatalf("investigating callback=%q", markup.InlineKeyboard[1][0].CallbackData)
 	}
 }
 
@@ -156,6 +162,7 @@ func TestSendTestWebhookSigned(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("UPZO_ALLOW_PRIVATE_WEBHOOKS", "true")
 	cfg, _ := json.Marshal(map[string]any{"url": srv.URL, "secret": "whsec"})
 	ch := model.NotificationChannel{
 		ID:      uuid.New(),
@@ -195,6 +202,7 @@ func TestSendTestTelegramUsesHTMLAndMockAPI(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("UPZO_ALLOW_PRIVATE_WEBHOOKS", "true")
 	cfg, _ := json.Marshal(map[string]any{
 		"bot_token": "TOKEN",
 		"chat_id":   float64(-1001234),

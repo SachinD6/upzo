@@ -2,47 +2,91 @@ import * as React from "react";
 import { cn } from "@/lib/utils";
 
 const baseFieldClass =
-  "w-full rounded-lg border border-border bg-surface text-sm text-ink placeholder:text-muted transition-colors " +
-  "focus:outline-none focus:border-border-strong focus:ring-2 focus:ring-[var(--ring)] " +
-  "disabled:opacity-50 disabled:cursor-not-allowed";
+  "w-full rounded-lg border border-border bg-surface text-[13.5px] text-ink placeholder:text-muted shadow-[var(--shadow-xs)] " +
+  "transition-[border-color,box-shadow,background-color] duration-150 " +
+  "hover:border-border-strong focus:outline-none focus:border-border-strong focus:ring-2 focus:ring-[var(--ring)] " +
+  "disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-border";
 
-export const Input = React.forwardRef<
-  HTMLInputElement,
-  React.InputHTMLAttributes<HTMLInputElement>
->(({ className, ...props }, ref) => (
-  <input
-    ref={ref}
-    className={cn(baseFieldClass, "h-9 px-3", className)}
-    {...props}
-  />
-));
+const errorFieldClass =
+  "border-[var(--status-down-border)] hover:border-[var(--status-down)] focus:border-[var(--status-down)]";
+
+export interface InputProps
+  extends React.InputHTMLAttributes<HTMLInputElement> {
+  error?: boolean;
+}
+
+export const Input = React.forwardRef<HTMLInputElement, InputProps>(
+  ({ className, error, ...props }, ref) => (
+    <input
+      ref={ref}
+      aria-invalid={error || undefined}
+      className={cn(
+        baseFieldClass,
+        "h-9 px-3",
+        error && errorFieldClass,
+        className,
+      )}
+      {...props}
+    />
+  ),
+);
 Input.displayName = "Input";
 
-export const Textarea = React.forwardRef<
-  HTMLTextAreaElement,
-  React.TextareaHTMLAttributes<HTMLTextAreaElement>
->(({ className, ...props }, ref) => (
-  <textarea
-    ref={ref}
-    className={cn(baseFieldClass, "px-3 py-2 min-h-[84px] resize-y", className)}
-    {...props}
-  />
-));
+export interface TextareaProps
+  extends React.TextareaHTMLAttributes<HTMLTextAreaElement> {
+  error?: boolean;
+}
+
+export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
+  ({ className, error, ...props }, ref) => (
+    <textarea
+      ref={ref}
+      aria-invalid={error || undefined}
+      className={cn(
+        baseFieldClass,
+        "px-3 py-2 min-h-[84px] leading-5 resize-y",
+        error && errorFieldClass,
+        className,
+      )}
+      {...props}
+    />
+  ),
+);
 Textarea.displayName = "Textarea";
 
-export const Select = React.forwardRef<
-  HTMLSelectElement,
-  React.SelectHTMLAttributes<HTMLSelectElement>
->(({ className, children, ...props }, ref) => (
-  <select
-    ref={ref}
-    className={cn(baseFieldClass, "h-9 px-2.5 pr-8 cursor-pointer", className)}
-    {...props}
-  >
-    {children}
-  </select>
-));
+export interface SelectProps
+  extends React.SelectHTMLAttributes<HTMLSelectElement> {
+  error?: boolean;
+}
+
+export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
+  ({ className, children, error, ...props }, ref) => (
+    <select
+      ref={ref}
+      aria-invalid={error || undefined}
+      className={cn(
+        baseFieldClass,
+        "upzo-select h-9 pl-3 pr-8 cursor-pointer",
+        error && errorFieldClass,
+        className,
+      )}
+      {...props}
+    >
+      {children}
+    </select>
+  ),
+);
 Select.displayName = "Select";
+
+export interface FieldProps {
+  label: string;
+  hint?: string;
+  error?: string;
+  required?: boolean;
+  children: React.ReactNode;
+  className?: string;
+  htmlFor?: string;
+}
 
 export function Field({
   label,
@@ -51,26 +95,31 @@ export function Field({
   required,
   children,
   className,
-}: {
-  label: string;
-  hint?: string;
-  error?: string;
-  required?: boolean;
-  children: React.ReactNode;
-  className?: string;
-}) {
+  htmlFor,
+}: FieldProps) {
   return (
-    <label className={cn("block space-y-1.5", className)}>
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-ink">
+    <label htmlFor={htmlFor} className={cn("block space-y-1.5", className)}>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[12px] font-medium text-ink leading-4">
           {label}
-          {required && <span className="text-[var(--status-down)] ml-0.5">*</span>}
+          {required && (
+            <span className="text-[var(--status-down)] ml-0.5" aria-hidden="true">
+              *
+            </span>
+          )}
         </span>
-        {hint && <span className="text-[11px] text-muted">{hint}</span>}
+        {hint && (
+          <span className="text-[11.5px] text-muted leading-4">{hint}</span>
+        )}
       </div>
       {children}
       {error && (
-        <p className="text-[11px] text-[var(--status-down)] leading-4">{error}</p>
+        <p
+          role="alert"
+          className="text-[11.5px] font-medium text-[var(--status-down)] leading-4"
+        >
+          {error}
+        </p>
       )}
     </label>
   );
